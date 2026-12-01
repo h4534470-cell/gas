@@ -16,14 +16,23 @@ const hkenCookieCache = new GasScriptCache<{
   fetchedAt: number;
 }>('hken_cookie_v1');
 
+let cachedFlareSolverrUrlProp: string | null = null;
+
 function getScriptProperty(name: string): string {
+  if (name === 'FLARESOLVERR_URL' && cachedFlareSolverrUrlProp !== null) {
+    return cachedFlareSolverrUrlProp;
+  }
   try {
     const g = globalThis as unknown as {
       PropertiesService?: {
         getScriptProperties?: () => { getProperty?: (k: string) => string | null };
       };
     };
-    return (g.PropertiesService?.getScriptProperties?.()?.getProperty?.(name) || '').trim();
+    const val = (g.PropertiesService?.getScriptProperties?.()?.getProperty?.(name) || '').trim();
+    if (name === 'FLARESOLVERR_URL') {
+      cachedFlareSolverrUrlProp = val;
+    }
+    return val;
   } catch {
     return '';
   }
@@ -75,6 +84,9 @@ export interface BridgeBinaryResult {
   cfMitigated: string;
   setCookie?: string;
   buffer: Buffer;
+  text?: string;
+  base64?: string;
+  byteLength?: number;
   error?: string;
 }
 
@@ -153,6 +165,18 @@ interface BridgeRequestPayload {
   method?: 'GET' | 'POST';
   body?: string;
   maxRedirects?: number;
+  asText?: boolean;
+  asBase64?: boolean;
+}
+
+function encodeRawBytesToBase64(rawBytes: number[]): string {
+  const g = globalThis as unknown as {
+    Utilities?: { base64Encode?: (data: number[]) => string };
+  };
+  if (typeof g.Utilities?.base64Encode === 'function') {
+    return g.Utilities.base64Encode(rawBytes);
+  }
+  return Buffer.from(rawBytes).toString('base64');
 }
 
 async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<BridgeBinaryResult> {
@@ -224,8 +248,41 @@ async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<Bridge
         }
       }
 
-      const buf = Buffer.from(res.getContent() || []);
-      if (buf.length > maxBytes) {
+      const ok = status >= 200 && status < 300;
+      if (payload.asText && typeof res.getContentText === 'function') {
+        const text = String(res.getContentText('UTF-8') ?? '');
+        if (text.length > maxBytes) {
+          return {
+            ok: false,
+            status: 413,
+            finalUrl: currentUrl,
+            contentType,
+            contentRange,
+            acceptRanges,
+            cfMitigated,
+            setCookie: cookieStr,
+            buffer: Buffer.alloc(0),
+            text: '',
+            error: 'Response exceeds size limit',
+          };
+        }
+        return {
+          ok,
+          status,
+          finalUrl: currentUrl,
+          contentType,
+          contentRange,
+          acceptRanges,
+          cfMitigated,
+          setCookie: cookieStr,
+          buffer: Buffer.alloc(0),
+          text,
+          error: ok ? undefined : `HTTP ${status}`,
+        };
+      }
+
+      const rawContent = res.getContent() || [];
+      if (rawContent.length > maxBytes) {
         return {
           ok: false,
           status: 413,
@@ -240,7 +297,26 @@ async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<Bridge
         };
       }
 
-      const ok = status >= 200 && status < 300;
+      if (payload.asBase64) {
+        const headerBuf = Buffer.from(rawContent.slice(0, 16));
+        const base64 = ok && rawContent.length > 0 ? encodeRawBytesToBase64(rawContent) : '';
+        return {
+          ok,
+          status,
+          finalUrl: currentUrl,
+          contentType,
+          contentRange,
+          acceptRanges,
+          cfMitigated,
+          setCookie: cookieStr,
+          buffer: headerBuf,
+          base64,
+          byteLength: rawContent.length,
+          error: ok ? undefined : `HTTP ${status}`,
+        };
+      }
+
+      const buf = Buffer.from(rawContent);
       return {
         ok,
         status,
@@ -251,6 +327,7 @@ async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<Bridge
         cfMitigated,
         setCookie: cookieStr,
         buffer: buf,
+        text: payload.asText ? buf.toString('utf8') : undefined,
         error: ok ? undefined : `HTTP ${status}`,
       };
     }
@@ -316,38 +393,35 @@ function buildImageRequestHeaders(imageUrl: string, referer: string): Record<str
   return headers;
 }
 
-function detectImageMime(buf: Buffer, rawContentType: string): string {
+function detectImageMime(buf: Buffer | number[], rawContentType: string): string {
   const headerMime = rawContentType.split(';')[0].trim().toLowerCase();
   if (SAFE_IMAGE_MIME.test(headerMime)) {
     return headerMime === 'image/jpg' ? 'image/jpeg' : headerMime;
   }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+  const len = buf.length;
+  const b = (i: number) => buf[i] & 0xff;
+  if (len >= 3 && b(0) === 0xff && b(1) === 0xd8 && b(2) === 0xff) {
     return 'image/jpeg';
   }
-  if (
-    buf.length >= 8 &&
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47
-  ) {
+  if (len >= 8 && b(0) === 0x89 && b(1) === 0x50 && b(2) === 0x4e && b(3) === 0x47) {
     return 'image/png';
   }
-  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+  if (len >= 6 && b(0) === 0x47 && b(1) === 0x49 && b(2) === 0x46) {
     return 'image/gif';
   }
   if (
-    buf.length >= 12 &&
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    len >= 12 &&
+    b(0) === 0x52 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x46 &&
+    b(8) === 0x57 && b(9) === 0x45 && b(10) === 0x42 && b(11) === 0x50
   ) {
     return 'image/webp';
   }
-  if (buf.length >= 12 && buf.subarray(4, 12).toString('ascii') === 'ftypavif') {
+  if (
+    len >= 12 &&
+    b(4) === 0x66 && b(5) === 0x74 && b(6) === 0x79 && b(7) === 0x70 &&
+    b(8) === 0x61 && b(9) === 0x76 && b(10) === 0x69 && b(11) === 0x66
+  ) {
     return 'image/avif';
-  }
-  if (!headerMime || headerMime === 'application/octet-stream' || headerMime === 'binary/octet-stream') {
-    return '';
   }
   return '';
 }
@@ -375,12 +449,15 @@ export async function fetchImageAsBase64(
 
     try {
       const headers = buildImageRequestHeaders(imageUrl, referer);
-      const res = await bridgeFetchBinary(imageUrl, headers, {
-        timeoutSec: 10,
+      const res = await callGasFetchBridge({
+        url: imageUrl,
+        headers,
+        timeout: 10,
         maxBytes,
+        asBase64: true,
       });
 
-      if (!res.ok || res.buffer.length === 0) {
+      if (!res.ok || !res.base64) {
         return cached?.value ?? '';
       }
 
@@ -389,7 +466,7 @@ export async function fetchImageAsBase64(
         return cached?.value ?? '';
       }
 
-      const dataUri = `data:${detectedMime};base64,${res.buffer.toString('base64')}`;
+      const dataUri = `data:${detectedMime};base64,${res.base64}`;
       imageBase64Cache.set(cacheKey, dataUri, 30 * 60 * 1000, 2 * 60 * 60 * 1000);
       return dataUri;
     } catch {
@@ -440,7 +517,7 @@ async function fetchImagesBatchViaFetchAll(
   }
 
   const urlFetch = getUrlFetchApp();
-  const batchSize = Math.max(1, Math.min(concurrency, 10));
+  const batchSize = Math.max(1, Math.min(concurrency, 24));
 
   for (let start = 0; start < pendingIndices.length; start += batchSize) {
     if (totalEncodedChars >= maxTotalChars) break;
@@ -480,18 +557,18 @@ async function fetchImagesBatchViaFetchAll(
             continue;
           }
           const code = res.getResponseCode();
-          const buf = Buffer.from(res.getContent() || []);
+          const rawBytes = res.getContent() || [];
           const { headerMap } = normalizeResponseHeaders(res);
-          const detectedMime = detectImageMime(buf, headerMap.get('content-type') || '');
+          const detectedMime = detectImageMime(rawBytes, headerMap.get('content-type') || '');
 
           if (
             code >= 200 &&
             code < 300 &&
-            buf.length > 0 &&
-            buf.length <= maxBytes &&
+            rawBytes.length > 0 &&
+            rawBytes.length <= maxBytes &&
             detectedMime
           ) {
-            const dataUri = `data:${detectedMime};base64,${buf.toString('base64')}`;
+            const dataUri = `data:${detectedMime};base64,${encodeRawBytesToBase64(rawBytes)}`;
             imageBase64Cache.set(
               `${urls[item.idx]}|${referer}|${maxBytes}`,
               dataUri,
@@ -527,16 +604,17 @@ async function fetchImagesBatchViaFetchAll(
 
 export async function attachBase64Thumbnails<T extends { thumbnail: string }>(
   items: T[],
-  concurrency = 8,
+  concurrency = 24,
   referer = 'https://njavtv.com/',
 ): Promise<T[]> {
+  const effectiveConcurrency = Math.max(concurrency, 24);
   const results = items.map((item) => ({ ...item }));
   const urls = results.map((item) => item.thumbnail || '');
   const encoded = await fetchImagesBatchViaFetchAll(
     urls,
     referer,
     2 * 1024 * 1024,
-    concurrency,
+    effectiveConcurrency,
     4_000_000,
   );
   for (let i = 0; i < results.length; i++) {
@@ -550,14 +628,14 @@ export async function attachBase64Thumbnails<T extends { thumbnail: string }>(
 export async function fetchImagesAsBase64Batch(
   urls: string[],
   referer = 'https://momon-ga.com/',
-  concurrency = 8,
+  concurrency = 16,
   maxTotalChars = 3_200_000,
 ): Promise<Array<{ url: string; base64: string }>> {
   const encoded = await fetchImagesBatchViaFetchAll(
     urls,
     referer,
     8 * 1024 * 1024,
-    concurrency,
+    Math.max(concurrency, 12),
     maxTotalChars,
   );
   return urls
@@ -682,8 +760,9 @@ export async function fetchTargetPage(
       headers: buildBrowserHeaders(userAgent, cachedCf.cookie),
       timeout: 15,
       maxBytes: 8 * 1024 * 1024,
+      asText: true,
     });
-    const fastHtml = fastRes.buffer.toString('utf8');
+    const fastHtml = fastRes.text ?? '';
     if (fastRes.ok && !isCloudflareChallenge(fastRes.status, fastRes.cfMitigated, fastHtml)) {
       return {
         ok: true,
@@ -771,9 +850,10 @@ export async function fetchTargetPage(
     headers,
     timeout: 15,
     maxBytes: 8 * 1024 * 1024,
+    asText: true,
   });
 
-  let html = res.buffer.toString('utf8');
+  let html = res.text ?? '';
   let cfBlocked = isCloudflareChallenge(res.status, res.cfMitigated, html);
 
   if (!cfBlocked && res.status === 503) {
@@ -784,8 +864,9 @@ export async function fetchTargetPage(
       headers,
       timeout: 15,
       maxBytes: 8 * 1024 * 1024,
+      asText: true,
     });
-    html = res.buffer.toString('utf8');
+    html = res.text ?? '';
     cfBlocked = isCloudflareChallenge(res.status, res.cfMitigated, html);
   }
 
@@ -1022,13 +1103,14 @@ export async function fetchHkenPage(
       body: options.body,
       timeout: 15,
       maxBytes: 8 * 1024 * 1024,
+      asText: true,
     });
   };
 
   const cachedCookie = hkenCookieCache.get('cookie');
   if (cachedCookie && Date.now() - cachedCookie.value.fetchedAt < 45 * 60 * 1000) {
     const cachedRes = await doRequest(cachedCookie.value.cookie);
-    const cachedHtml = cachedRes.buffer.toString('utf8');
+    const cachedHtml = cachedRes.text ?? '';
     if (cachedRes.ok && !cachedHtml.includes('wsidchk')) {
       return {
         ok: true,
@@ -1051,8 +1133,9 @@ export async function fetchHkenPage(
     },
     timeout: 15,
     maxBytes: 2 * 1024 * 1024,
+    asText: true,
   });
-  const seedHtml = seedRes.buffer.toString('utf8');
+  const seedHtml = seedRes.text ?? '';
   if (!seedHtml.includes('wsidchk') && options.method !== 'POST' && seedRes.ok) {
     return {
       ok: true,
@@ -1116,7 +1199,7 @@ export async function fetchHkenPage(
     45 * 60 * 1000,
   );
   const finalRes = await doRequest(cookie);
-  const finalHtml = finalRes.buffer.toString('utf8');
+  const finalHtml = finalRes.text ?? '';
   if (!finalRes.ok || finalHtml.includes('wsidchk')) {
     return {
       ok: false,

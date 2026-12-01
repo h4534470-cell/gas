@@ -299,6 +299,7 @@ async function buildGasCodeGs(): Promise<string> {
       loader: 'ts',
       target: 'es2017',
       format: 'iife',
+      minify: true,
       charset: 'ascii',
       sourcefile: polyfillsPath,
     }).code,
@@ -316,7 +317,7 @@ async function buildGasCodeGs(): Promise<string> {
     mainFields: ['browser', 'module', 'main'],
     conditions: ['browser', 'import', 'default'],
     target: 'es2017',
-    minify: false,
+    minify: true,
     charset: 'ascii',
     plugins: [createGasEsbuildPlugin()],
     define: {
@@ -367,6 +368,10 @@ function gasApiDispatch(req) {
 
 function gasProxyImageBase64(imageUrl) {
   return __StreamLensGas.gasProxyImageBase64(imageUrl);
+}
+
+function gasProxyImagesBatch(imageUrls) {
+  return __StreamLensGas.gasProxyImagesBatch(imageUrls);
 }
 
 function gasHlsProxy(req) {

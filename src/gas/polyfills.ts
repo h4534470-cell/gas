@@ -955,8 +955,27 @@
         break;
       }
 
-      const bytes = finalRes.getContent();
-      const uint8 = g.Buffer.from(bytes);
+      let cachedText: string | null = null;
+      let cachedUint8: any = null;
+
+      const readUint8 = () => {
+        if (cachedUint8) return cachedUint8;
+        const bytes = finalRes.getContent();
+        cachedUint8 = g.Buffer.from(bytes);
+        return cachedUint8;
+      };
+
+      const readText = (): string => {
+        if (cachedText !== null) return cachedText;
+        if (!cachedUint8 && typeof finalRes.getContentText === 'function') {
+          const text = String(finalRes.getContentText('UTF-8') ?? '');
+          cachedText = text;
+          return text;
+        }
+        const text = String(readUint8().toString('utf8') ?? '');
+        cachedText = text;
+        return text;
+      };
 
       const makeRespObj = (): any => ({
         ok: finalStatus >= 200 && finalStatus < 300,
@@ -984,13 +1003,14 @@
           return makeRespObj();
         },
         arrayBuffer(): ArrayBuffer {
-          return uint8.buffer.slice(uint8.byteOffset, uint8.byteOffset + uint8.byteLength);
+          const u = readUint8();
+          return u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
         },
         text(): string {
-          return uint8.toString('utf8');
+          return readText();
         },
         json(): any {
-          return JSON.parse(uint8.toString('utf8'));
+          return JSON.parse(readText());
         },
       });
 

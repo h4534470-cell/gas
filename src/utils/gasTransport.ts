@@ -10,6 +10,7 @@ import { buildApiUrl, normalizeApiBase } from './apiBase';
 type GasRpcMethodName =
   | 'gasApiDispatch'
   | 'gasProxyImageBase64'
+  | 'gasProxyImagesBatch'
   | 'gasHlsProxy'
   | 'gasFetchBinaryBase64';
 
@@ -18,6 +19,7 @@ interface GasScriptRunner {
   withFailureHandler: (cb: (err: unknown) => void) => GasScriptRunner;
   gasApiDispatch: (req: unknown) => void;
   gasProxyImageBase64: (imageUrl: string) => void;
+  gasProxyImagesBatch: (imageUrls: string[]) => void;
   gasHlsProxy: (req: unknown) => void;
   gasFetchBinaryBase64: (req: unknown) => void;
 }
@@ -88,6 +90,9 @@ function callGasFunction<T>(fnName: GasRpcMethodName, ...args: unknown[]): Promi
           break;
         case 'gasProxyImageBase64':
           configured.gasProxyImageBase64(String(args[0] ?? ''));
+          break;
+        case 'gasProxyImagesBatch':
+          configured.gasProxyImagesBatch(Array.isArray(args[0]) ? (args[0] as string[]) : []);
           break;
         case 'gasHlsProxy':
           configured.gasHlsProxy(args[0]);
@@ -165,9 +170,72 @@ export async function apiFetch(
   });
 }
 
-const IMAGE_CACHE_MAX = 400;
+interface GasImagesBatchDto {
+  ok: boolean;
+  results?: Record<string, string>;
+}
+
+const IMAGE_CACHE_MAX = 500;
+const IMAGE_BATCH_MAX = 8;
 const imageDataUrlCache = new Map<string, string>();
 const inFlightImages = new Map<string, Promise<string>>();
+
+let pendingBatchUrls: Array<{
+  url: string;
+  resolve: (dataUrl: string) => void;
+}> = [];
+let pendingBatchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cacheImageDataUrl(key: string, dataUrl: string): void {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return;
+  if (imageDataUrlCache.size >= IMAGE_CACHE_MAX) {
+    const oldest = imageDataUrlCache.keys().next().value;
+    if (oldest !== undefined) imageDataUrlCache.delete(oldest);
+  }
+  imageDataUrlCache.set(key, dataUrl);
+}
+
+function flushImageProxyBatch(): void {
+  if (pendingBatchTimer !== null) {
+    clearTimeout(pendingBatchTimer);
+    pendingBatchTimer = null;
+  }
+  if (pendingBatchUrls.length === 0) return;
+
+  const batch = pendingBatchUrls.splice(0, IMAGE_BATCH_MAX);
+  if (pendingBatchUrls.length > 0) {
+    pendingBatchTimer = setTimeout(flushImageProxyBatch, 0);
+  }
+
+  if (batch.length === 1) {
+    const item = batch[0];
+    callGasFunction<GasImageProxyDto>('gasProxyImageBase64', item.url)
+      .then((dto) => {
+        const val = dto?.ok && dto.dataUrl && dto.dataUrl.startsWith('data:image/') ? dto.dataUrl : '';
+        if (val) cacheImageDataUrl(item.url, val);
+        item.resolve(val);
+      })
+      .catch(() => item.resolve(''));
+    return;
+  }
+
+  const urls = batch.map((b) => b.url);
+  callGasFunction<GasImagesBatchDto>('gasProxyImagesBatch', urls)
+    .then((dto) => {
+      const map = dto?.results ?? {};
+      for (const item of batch) {
+        const raw = map[item.url] ?? '';
+        const val = raw && raw.startsWith('data:image/') ? raw : '';
+        if (val) cacheImageDataUrl(item.url, val);
+        item.resolve(val);
+      }
+    })
+    .catch(() => {
+      for (const item of batch) {
+        item.resolve('');
+      }
+    });
+}
 
 export async function gasProxyImageDataUrl(imageUrl: string): Promise<string> {
   const trimmed = String(imageUrl ?? '').trim();
@@ -184,22 +252,16 @@ export async function gasProxyImageDataUrl(imageUrl: string): Promise<string> {
   const pending = inFlightImages.get(trimmed);
   if (pending) return pending;
 
-  const task = callGasFunction<GasImageProxyDto>('gasProxyImageBase64', trimmed)
-    .then((dto) => {
-      if (dto?.ok && dto.dataUrl && dto.dataUrl.startsWith('data:image/')) {
-        if (imageDataUrlCache.size >= IMAGE_CACHE_MAX) {
-          const oldest = imageDataUrlCache.keys().next().value;
-          if (oldest !== undefined) imageDataUrlCache.delete(oldest);
-        }
-        imageDataUrlCache.set(trimmed, dto.dataUrl);
-        return dto.dataUrl;
-      }
-      return '';
-    })
-    .catch(() => '')
-    .finally(() => {
-      inFlightImages.delete(trimmed);
-    });
+  const task = new Promise<string>((resolve) => {
+    pendingBatchUrls.push({ url: trimmed, resolve });
+    if (pendingBatchUrls.length >= IMAGE_BATCH_MAX) {
+      flushImageProxyBatch();
+    } else if (pendingBatchTimer === null) {
+      pendingBatchTimer = setTimeout(flushImageProxyBatch, 16);
+    }
+  }).finally(() => {
+    inFlightImages.delete(trimmed);
+  });
 
   inFlightImages.set(trimmed, task);
   return task;

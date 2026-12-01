@@ -67,6 +67,7 @@ const GAS_MAX_TTL_SEC = 21600; // 6 hours max for CacheService
 export class GasScriptCache<T = unknown> {
   private readonly l1 = new Map<string, CacheEntry<T>>();
   private readonly inflight = new Map<string, Promise<unknown>>();
+  private readonly knownChunked = new Set<string>();
   private readonly namespace: string;
 
   constructor(namespace: string) {
@@ -114,6 +115,7 @@ export class GasScriptCache<T = unknown> {
       let serialized = topHit[shortKey] ?? null;
 
       if (!serialized && topHit[metaKey]) {
+        this.knownChunked.add(shortKey);
         const manifest = JSON.parse(topHit[metaKey]) as ChunkManifest;
         if (
           !manifest.__chunked ||
@@ -224,7 +226,10 @@ export class GasScriptCache<T = unknown> {
       }
 
       if (serialized.length <= GAS_CHUNK_SIZE) {
-        scriptCache.remove(metaKey);
+        if (this.knownChunked.has(shortKey)) {
+          scriptCache.remove(metaKey);
+          this.knownChunked.delete(shortKey);
+        }
         scriptCache.put(shortKey, serialized, ttlSec);
         return;
       }
@@ -241,6 +246,7 @@ export class GasScriptCache<T = unknown> {
         );
       }
       batch[metaKey] = JSON.stringify({ __chunked: true, count });
+      this.knownChunked.add(shortKey);
       scriptCache.remove(shortKey);
       scriptCache.putAll(batch, ttlSec);
     } catch {

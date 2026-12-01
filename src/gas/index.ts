@@ -5,6 +5,7 @@ import {
   gasFetchBinaryBase64,
   gasHlsProxy,
   gasProxyImageBase64,
+  gasProxyImagesBatch,
 } from './gas_server.ts';
 
 export {
@@ -14,4 +15,5 @@ export {
   gasFetchBinaryBase64,
   gasHlsProxy,
   gasProxyImageBase64,
+  gasProxyImagesBatch,
 };

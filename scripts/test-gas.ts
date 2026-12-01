@@ -920,6 +920,7 @@ test('1. Build artifacts integrity & exact UI/copy preservation', () => {
     'function doPost(',
     'function gasApiDispatch(',
     'function gasProxyImageBase64(',
+    'function gasProxyImagesBatch(',
     'function gasHlsProxy(',
     'function gasFetchBinaryBase64(',
   ]) {
@@ -1433,6 +1434,15 @@ test('6. gasProxyImageBase64 & gasHlsProxy manifest rewrite + disguised PNG TS s
   assert.equal(rangeRes.status, 206);
   assert.equal(rangeRes.contentRange, 'bytes 0-3/16');
   assert.equal(Buffer.from(rangeRes.bodyBase64 || '', 'base64').toString('utf8'), '0123');
+
+  // Batched parallel image proxy RPC
+  const batchImgs = sim.invokeRpc<{ ok: boolean; results: Record<string, string> }>(
+    'gasProxyImagesBatch',
+    ['https://cdn-img.hitomi.la/1.png', 'https://octet-img.example/bin'],
+  );
+  assert.equal(batchImgs.ok, true);
+  assert.ok(batchImgs.results['https://cdn-img.hitomi.la/1.png']?.startsWith('data:image/png;base64,'));
+  assert.ok(batchImgs.results['https://octet-img.example/bin']?.startsWith('data:image/jpeg;base64,'));
 });
 
 test('7. FlareSolverr 403 challenge solve & cf_v1 persistence across VM invocations', () => {

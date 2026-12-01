@@ -3023,6 +3023,28 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
   return makeJsonResponse(404, { ok: false, error: `Unknown API route: ${method} ${pathname}` });
 }
 
+function inferImageReferer(hostname: string): string {
+  const h = hostname.toLowerCase();
+  if (h.includes('momon-ga')) return 'https://momon-ga.com/';
+  if (h.includes('gold-usergeneratedcontent.net') || h.includes('hitomi.la')) return 'https://hitomi.la/';
+  if (h.includes('pashalism')) return 'https://pashalism.com/';
+  if (h.includes('eropuru')) return 'https://www.eropuru.com/';
+  if (h.includes('nukibooks')) return 'https://nukibooks.com/';
+  if (h.includes('xvideos')) return 'https://www.xvideos.com/';
+  if (h.includes('jable')) return 'https://jable.tv/';
+  if (h.includes('xsz-av')) return 'https://jp.xsz-av.com/';
+  if (h.includes('niji-gazo')) return 'https://niji-gazo.com/';
+  if (h.includes('h-ken.net')) return 'https://www.h-ken.net/';
+  if (h.includes('min-h.com')) return 'https://min-h.com/';
+  if (h.includes('phncdn') || h.includes('pornhub')) return 'https://jp.pornhub.com/';
+  if (h.includes('twimg') || h.includes('twrank')) return 'https://twrank.net/';
+  if (h.includes('missav')) return 'https://missav.ws/';
+  if (h.includes('mangaraw') || h.includes('mangarw') || h.includes('mangabuzz')) {
+    return 'https://mangaraw.co.uk/';
+  }
+  return 'https://njavtv.com/';
+}
+
 export async function gasProxyImageBase64(imageUrl: string): Promise<{
   ok: boolean;
   dataUrl: string;
@@ -3038,26 +3060,7 @@ export async function gasProxyImageBase64(imageUrl: string): Promise<{
     }
 
     const validated = await validateExternalUrl(raw, { requireHttps: false });
-    const h = validated.hostname.toLowerCase();
-
-    let referer = 'https://njavtv.com/';
-    if (h.includes('momon-ga')) referer = 'https://momon-ga.com/';
-    else if (h.includes('gold-usergeneratedcontent.net') || h.includes('hitomi.la'))
-      referer = 'https://hitomi.la/';
-    else if (h.includes('pashalism')) referer = 'https://pashalism.com/';
-    else if (h.includes('eropuru')) referer = 'https://www.eropuru.com/';
-    else if (h.includes('nukibooks')) referer = 'https://nukibooks.com/';
-    else if (h.includes('xvideos')) referer = 'https://www.xvideos.com/';
-    else if (h.includes('jable')) referer = 'https://jable.tv/';
-    else if (h.includes('xsz-av')) referer = 'https://jp.xsz-av.com/';
-    else if (h.includes('niji-gazo')) referer = 'https://niji-gazo.com/';
-    else if (h.includes('h-ken.net')) referer = 'https://www.h-ken.net/';
-    else if (h.includes('min-h.com')) referer = 'https://min-h.com/';
-    else if (h.includes('phncdn') || h.includes('pornhub')) referer = 'https://jp.pornhub.com/';
-    else if (h.includes('twimg') || h.includes('twrank')) referer = 'https://twrank.net/';
-    else if (h.includes('missav')) referer = 'https://missav.ws/';
-    else if (h.includes('mangaraw') || h.includes('mangarw') || h.includes('mangabuzz'))
-      referer = 'https://mangaraw.co.uk/';
+    const referer = inferImageReferer(validated.hostname);
 
     const dataUrl = await fetchImageAsBase64(validated.toString(), referer, 8 * 1024 * 1024);
     if (!dataUrl) {
@@ -3071,6 +3074,56 @@ export async function gasProxyImageBase64(imageUrl: string): Promise<{
       error: err instanceof Error ? err.message : 'Invalid image URL',
     };
   }
+}
+
+export async function gasProxyImagesBatch(imageUrls: string[]): Promise<{
+  ok: boolean;
+  results: Record<string, string>;
+}> {
+  const results: Record<string, string> = {};
+  if (!Array.isArray(imageUrls) || imageUrls.length === 0) {
+    return { ok: true, results };
+  }
+
+  const uniqueUrls = Array.from(
+    new Set(
+      imageUrls
+        .map((u) => (typeof u === 'string' ? u.trim() : ''))
+        .filter((u) => u.length > 0),
+    ),
+  ).slice(0, 12);
+
+  const groupedByReferer = new Map<string, Array<{ raw: string; normalized: string }>>();
+  for (const raw of uniqueUrls) {
+    if (raw.startsWith('data:image/')) {
+      results[raw] = raw;
+      continue;
+    }
+    try {
+      const validated = await validateExternalUrl(raw, { requireHttps: false });
+      const referer = inferImageReferer(validated.hostname);
+      const list = groupedByReferer.get(referer) ?? [];
+      list.push({ raw, normalized: validated.toString() });
+      groupedByReferer.set(referer, list);
+    } catch {
+      results[raw] = '';
+    }
+  }
+
+  for (const [referer, entries] of groupedByReferer.entries()) {
+    const batch = await fetchImagesAsBase64Batch(
+      entries.map((e) => e.normalized),
+      referer,
+      entries.length,
+      3_200_000,
+    );
+    const byNorm = new Map(batch.map((item) => [item.url, item.base64]));
+    for (const entry of entries) {
+      results[entry.raw] = byNorm.get(entry.normalized) ?? '';
+    }
+  }
+
+  return { ok: true, results };
 }
 
 export interface GasHlsProxyRequest {
