@@ -925,6 +925,11 @@ test('1. Build artifacts integrity & exact UI/copy preservation', () => {
   ]) {
     assert.ok(codeGs.includes(fn), `Missing top-level Apps Script entrypoint: ${fn}`);
   }
+
+  const hiddenOrControlRe =
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u0600-\u0605\u061C\u115F\u1160\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF\u{E0000}-\u{E007F}\p{Cf}]/u;
+  assert.ok(!hiddenOrControlRe.test(codeGs), 'gas/Code.gs contains hidden/bidi/control Unicode');
+  assert.ok(!hiddenOrControlRe.test(html), 'gas/Index.html contains hidden/bidi/control Unicode');
 });
 
 test('2. doGet HTML output, doGet JSON API mode, and doPost JSON dispatch', () => {

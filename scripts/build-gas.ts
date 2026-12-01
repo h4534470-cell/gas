@@ -153,6 +153,88 @@ export function transformAsyncToSyncJs(jsSource: string, filename = 'module.js')
   return out;
 }
 
+// Matches bidirectional, invisible format, control (except \t/\r/\n), and replacement characters
+// that trigger GitHub's "bidirectional or hidden Unicode text" security warning.
+const HIDDEN_OR_CONTROL_CHAR_RE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u0600-\u0605\u061C\u115F\u1160\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF\u{E0000}-\u{E007F}\p{Cf}]/gu;
+
+function escapeCharForJsLiteral(ch: string): string {
+  const cp = ch.codePointAt(0)!;
+  if (cp <= 0xffff) {
+    return `\\u${cp.toString(16).padStart(4, '0')}`;
+  }
+  return `\\u{${cp.toString(16)}}`;
+}
+
+function sanitizeJsHiddenUnicode(jsSource: string, filename = 'bundle.js'): string {
+  HIDDEN_OR_CONTROL_CHAR_RE.lastIndex = 0;
+  if (!HIDDEN_OR_CONTROL_CHAR_RE.test(jsSource)) {
+    return jsSource;
+  }
+
+  const ast = parseAst(jsSource);
+  const ms = new MagicString(jsSource);
+  const touchedRanges: Array<[number, number]> = [];
+
+  const isTouched = (start: number, end: number) =>
+    touchedRanges.some(([rs, re]) => Math.max(rs, start) < Math.min(re, end));
+
+  walkAst(ast, null, (node) => {
+    if (
+      (node.type === 'Literal' || node.type === 'TemplateElement') &&
+      typeof node.start === 'number' &&
+      typeof node.end === 'number' &&
+      node.end > node.start
+    ) {
+      const slice = jsSource.slice(node.start, node.end);
+      HIDDEN_OR_CONTROL_CHAR_RE.lastIndex = 0;
+      if (!HIDDEN_OR_CONTROL_CHAR_RE.test(slice)) return;
+      if (isTouched(node.start, node.end)) return;
+      touchedRanges.push([node.start, node.end]);
+
+      const replaced = slice.replace(HIDDEN_OR_CONTROL_CHAR_RE, (ch, offset: number) => {
+        let backslashCount = 0;
+        for (let i = offset - 1; i >= 0 && slice[i] === '\\'; i--) {
+          backslashCount++;
+        }
+        // If escaped by a literal odd backslash (e.g. `\<U+200B>`), keep valid syntax
+        if (backslashCount % 2 === 1) {
+          return escapeCharForJsLiteral(ch).slice(1);
+        }
+        return escapeCharForJsLiteral(ch);
+      });
+      ms.overwrite(node.start, node.end, replaced);
+    }
+  });
+
+  // Strip any remaining hidden/bidi/control characters outside literals (e.g. comments)
+  let out = ms.toString();
+  HIDDEN_OR_CONTROL_CHAR_RE.lastIndex = 0;
+  if (HIDDEN_OR_CONTROL_CHAR_RE.test(out)) {
+    out = out.replace(HIDDEN_OR_CONTROL_CHAR_RE, '');
+  }
+
+  try {
+    parseAst(out);
+  } catch (err) {
+    throw new Error(
+      `Hidden Unicode sanitization produced invalid JS in ${filename}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  return out;
+}
+
+function assertNoHiddenUnicode(content: string, label: string): void {
+  HIDDEN_OR_CONTROL_CHAR_RE.lastIndex = 0;
+  const match = HIDDEN_OR_CONTROL_CHAR_RE.exec(content);
+  if (match) {
+    const cp = match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+    throw new Error(`${label} contains hidden/bidi/control Unicode character U+${cp}`);
+  }
+}
+
 function createGasEsbuildPlugin(): esbuild.Plugin {
   const cryptoShim = path.join(ROOT_DIR, 'src/gas/node_crypto_shim.ts');
   const bufferShim = path.join(ROOT_DIR, 'src/gas/node_buffer_shim.ts');
@@ -207,12 +289,16 @@ function createGasEsbuildPlugin(): esbuild.Plugin {
 async function buildGasCodeGs(): Promise<string> {
   const polyfillsPath = path.join(ROOT_DIR, 'src/gas/polyfills.ts');
   const polyfillsRaw = await fs.promises.readFile(polyfillsPath, 'utf8');
-  const polyfillsJs = esbuild.transformSync(polyfillsRaw, {
-    loader: 'ts',
-    target: 'es2020',
-    format: 'iife',
-    sourcefile: polyfillsPath,
-  }).code;
+  const polyfillsJs = sanitizeJsHiddenUnicode(
+    esbuild.transformSync(polyfillsRaw, {
+      loader: 'ts',
+      target: 'es2020',
+      format: 'iife',
+      charset: 'ascii',
+      sourcefile: polyfillsPath,
+    }).code,
+    'polyfills.js',
+  );
 
   const entryPath = path.join(ROOT_DIR, 'src/gas/index.ts');
   const bundleResult = await esbuild.build({
@@ -226,7 +312,7 @@ async function buildGasCodeGs(): Promise<string> {
     conditions: ['browser', 'import', 'default'],
     target: 'es2020',
     minify: false,
-    charset: 'utf8',
+    charset: 'ascii',
     plugins: [createGasEsbuildPlugin()],
     define: {
       'process.env.NODE_ENV': '"production"',
@@ -237,7 +323,7 @@ async function buildGasCodeGs(): Promise<string> {
     throw new Error('esbuild produced no output for Code.gs');
   }
 
-  const coreBundleJs = bundleResult.outputFiles[0].text;
+  const coreBundleJs = sanitizeJsHiddenUnicode(bundleResult.outputFiles[0].text, 'coreBundle.js');
 
   // Verify no unresolved async functions, await expressions, or CommonJS require() leaks exist
   if (/\brequire\(["']node:/.test(coreBundleJs)) {
@@ -289,7 +375,7 @@ function gasFetchBinaryBase64(req) {
 
   const fullCodeGs = [
     '// Built for Google Apps Script V8 Runtime',
-    '// Generated by scripts/build-gas.ts — do not edit manually.',
+    '// Generated by scripts/build-gas.ts -- do not edit manually.',
     '',
     polyfillsJs.trim(),
     '',
@@ -299,6 +385,7 @@ function gasFetchBinaryBase64(req) {
     '',
   ].join('\n');
 
+  assertNoHiddenUnicode(fullCodeGs, 'gas/Code.gs');
   await fs.promises.writeFile(path.join(GAS_OUT_DIR, 'Code.gs'), fullCodeGs, 'utf8');
   return fullCodeGs;
 }
@@ -346,7 +433,9 @@ async function buildGasIndexHtml(): Promise<string> {
       if (!fs.existsSync(absJs)) {
         throw new Error(`Missing built JS asset: ${absJs}`);
       }
-      const js = fs.readFileSync(absJs, 'utf8').replace(/<\/script/gi, '<\\/script');
+      const rawJs = fs.readFileSync(absJs, 'utf8');
+      const sanitizedJs = sanitizeJsHiddenUnicode(rawJs, relPath);
+      const js = sanitizedJs.replace(/<\/script/gi, '<\\/script');
       inlinedScripts.push(`<script type="module">\n${js}\n</script>`);
       return '';
     },
@@ -361,6 +450,7 @@ async function buildGasIndexHtml(): Promise<string> {
     throw new Error('Uninlined local /assets/ reference found in Index.html');
   }
 
+  assertNoHiddenUnicode(html, 'gas/Index.html');
   await fs.promises.writeFile(path.join(GAS_OUT_DIR, 'Index.html'), html, 'utf8');
   return html;
 }
