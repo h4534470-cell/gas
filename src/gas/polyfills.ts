@@ -394,9 +394,12 @@
 
       readBigUInt64BE(offset = 0): bigint {
         const view = new DataView(this.buffer, this.byteOffset, this.byteLength);
-        const hi = BigInt(view.getUint32(offset, false));
-        const lo = BigInt(view.getUint32(offset + 4, false));
-        return (hi << 32n) | lo;
+        const hi = view.getUint32(offset, false);
+        const lo = view.getUint32(offset + 4, false);
+        if (typeof BigInt === 'function') {
+          return BigInt(hi) * BigInt(4294967296) + BigInt(lo);
+        }
+        return (hi * 4294967296 + lo) as unknown as bigint;
       }
 
       writeUInt8(value: number, offset = 0): number {
@@ -649,7 +652,7 @@
           throw new TypeError('Invalid URL');
         }
 
-        const opaqueSchemeMatch = input.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(?!\/\/)(.*)$/s);
+        const opaqueSchemeMatch = input.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(?!\/\/)([\s\S]*)$/);
         if (opaqueSchemeMatch) {
           this.protocol = `${opaqueSchemeMatch[1].toLowerCase()}:`;
           this.hostname = '';

@@ -15,6 +15,11 @@ interface AstNodeLike {
   start?: number;
   end?: number;
   async?: boolean;
+  operator?: string;
+  bigint?: string;
+  raw?: string;
+  regex?: { pattern?: string; flags?: string };
+  param?: unknown;
   key?: AstNodeLike;
   value?: AstNodeLike;
   argument?: AstNodeLike;
@@ -272,7 +277,7 @@ function createGasEsbuildPlugin(): esbuild.Plugin {
         const rawTs = await fs.promises.readFile(normalized, 'utf8');
         const stripped = esbuild.transformSync(rawTs, {
           loader: 'ts',
-          target: 'es2020',
+          target: 'es2017',
           sourcefile: normalized,
         });
         const syncJs = transformAsyncToSyncJs(stripped.code, normalized);
@@ -292,7 +297,7 @@ async function buildGasCodeGs(): Promise<string> {
   const polyfillsJs = sanitizeJsHiddenUnicode(
     esbuild.transformSync(polyfillsRaw, {
       loader: 'ts',
-      target: 'es2020',
+      target: 'es2017',
       format: 'iife',
       charset: 'ascii',
       sourcefile: polyfillsPath,
@@ -310,7 +315,7 @@ async function buildGasCodeGs(): Promise<string> {
     platform: 'browser',
     mainFields: ['browser', 'module', 'main'],
     conditions: ['browser', 'import', 'default'],
-    target: 'es2020',
+    target: 'es2017',
     minify: false,
     charset: 'ascii',
     plugins: [createGasEsbuildPlugin()],
@@ -384,6 +389,29 @@ function gasFetchBinaryBase64(req) {
     wrapperFooter,
     '',
   ].join('\n');
+
+  const fullCodeAst = parseAst(fullCodeGs);
+  const gasSyntaxIssues = new Set<string>();
+  walkAst(fullCodeAst, null, (node, parent) => {
+    if (node.type === 'ChainExpression') gasSyntaxIssues.add('ChainExpression (?.)');
+    else if (node.type === 'LogicalExpression' && node.operator === '??') gasSyntaxIssues.add('Nullish coalescing (??)');
+    else if (node.type === 'Literal' && node.bigint) gasSyntaxIssues.add(`BigInt literal (${node.raw ?? node.bigint})`);
+    else if (node.type === 'Literal' && node.regex?.flags && /[sdvy]/.test(node.regex.flags)) {
+      gasSyntaxIssues.add(`Unsupported regex flag (${node.regex.flags})`);
+    } else if (node.type === 'CatchClause' && !node.param) gasSyntaxIssues.add('Optional catch binding');
+    else if (node.type === 'SpreadElement' && parent?.type === 'ObjectExpression') gasSyntaxIssues.add('Object spread');
+    else if (node.type === 'RestElement' && parent?.type === 'ObjectPattern') gasSyntaxIssues.add('Object rest');
+    else if (
+      node.type === 'PropertyDefinition' ||
+      node.type === 'PrivateIdentifier' ||
+      node.type === 'StaticBlock'
+    ) {
+      gasSyntaxIssues.add(node.type);
+    }
+  });
+  if (gasSyntaxIssues.size > 0) {
+    throw new Error(`Built Code.gs contains GAS-incompatible syntax: ${[...gasSyntaxIssues].join(', ')}`);
+  }
 
   assertNoHiddenUnicode(fullCodeGs, 'gas/Code.gs');
   await fs.promises.writeFile(path.join(GAS_OUT_DIR, 'Code.gs'), fullCodeGs, 'utf8');
