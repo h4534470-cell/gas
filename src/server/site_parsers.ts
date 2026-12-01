@@ -886,7 +886,12 @@ export function parseNukibooksListFromHtml(
     if (seen.has(id)) return;
 
     const $img = $el.find('.gallery-item-figure img, img').first();
-    const rawThumb = $img.attr('data-src') || $img.attr('src') || '';
+    const rawThumb =
+      $img.attr('data-src') ||
+      $img.attr('data-original') ||
+      $img.attr('data-lazy-src') ||
+      $img.attr('src') ||
+      '';
     const thumbAbs = toAbsoluteUrl(rawThumb, 'https://nukibooks.com');
     const validThumb = thumbAbs && isSafeHttpUrl(thumbAbs) ? thumbAbs : '';
 
@@ -941,7 +946,12 @@ export function parseNukibooksDetailFromHtml(
 
   $('.article-page-list img').each((_i, el) => {
     const $img = $(el);
-    const raw = $img.attr('data-src') || $img.attr('src') || '';
+    const raw =
+      $img.attr('data-src') ||
+      $img.attr('data-original') ||
+      $img.attr('data-lazy-src') ||
+      $img.attr('src') ||
+      '';
     if (!raw || raw.startsWith('data:')) return;
     const abs = toAbsoluteUrl(raw, 'https://nukibooks.com');
     if (!abs || !isSafeHttpUrl(abs)) return;

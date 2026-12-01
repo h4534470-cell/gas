@@ -1743,8 +1743,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `nukibooks:list:cat=${category}:t=${sortType}:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 10 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'NukiBooks の取得に失敗しました',
         },
         async () => {
@@ -1815,8 +1815,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `nukibooks:detail:${validated.toString()}`,
-          ttlMs: 15 * 60 * 1000,
-          staleGraceMs: 60 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'NukiBooks 作品の解析に失敗しました',
         },
         async () => {

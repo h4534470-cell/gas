@@ -449,13 +449,28 @@ export async function fetchImageAsBase64(
 
     try {
       const headers = buildImageRequestHeaders(imageUrl, referer);
-      const res = await callGasFetchBridge({
+      let res = await callGasFetchBridge({
         url: imageUrl,
         headers,
         timeout: 10,
         maxBytes,
         asBase64: true,
       });
+
+      if (
+        (!res.ok || !res.base64) &&
+        (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)
+      ) {
+        const g = globalThis as unknown as { Utilities?: { sleep?: (ms: number) => void } };
+        g.Utilities?.sleep?.(250);
+        res = await callGasFetchBridge({
+          url: imageUrl,
+          headers,
+          timeout: 10,
+          maxBytes,
+          asBase64: true,
+        });
+      }
 
       if (!res.ok || !res.base64) {
         return cached?.value ?? '';
@@ -549,11 +564,12 @@ async function fetchImagesBatchViaFetchAll(
     if (typeof urlFetch.fetchAll === 'function' && validForChunk.length > 1) {
       try {
         const responses = urlFetch.fetchAll(validForChunk.map((item) => item.req));
+        const retryItems: Array<{ idx: number }> = [];
         for (let k = 0; k < validForChunk.length; k++) {
           const item = validForChunk[k];
           const res = responses[k];
           if (!res) {
-            results[item.idx] = staleFallbacks[item.idx] || '';
+            retryItems.push(item);
             continue;
           }
           const code = res.getResponseCode();
@@ -579,8 +595,28 @@ async function fetchImagesBatchViaFetchAll(
               results[item.idx] = dataUri;
               totalEncodedChars += dataUri.length;
             }
+          } else if (code === 403 || code === 429 || code === 502 || code === 503 || code === 504) {
+            retryItems.push(item);
           } else {
             results[item.idx] = staleFallbacks[item.idx] || '';
+          }
+        }
+        if (retryItems.length > 0 && retryItems.length <= 8 && totalEncodedChars < maxTotalChars) {
+          const g = globalThis as unknown as { Utilities?: { sleep?: (ms: number) => void } };
+          g.Utilities?.sleep?.(200);
+          for (const rItem of retryItems) {
+            if (totalEncodedChars >= maxTotalChars) break;
+            const b64 = await fetchImageAsBase64(urls[rItem.idx], referer, maxBytes);
+            if (b64 && totalEncodedChars + b64.length <= maxTotalChars) {
+              results[rItem.idx] = b64;
+              totalEncodedChars += b64.length;
+            } else {
+              results[rItem.idx] = staleFallbacks[rItem.idx] || '';
+            }
+          }
+        } else {
+          for (const rItem of retryItems) {
+            results[rItem.idx] = staleFallbacks[rItem.idx] || '';
           }
         }
         continue;
@@ -733,12 +769,18 @@ export async function fetchTargetPage(
       Accept:
         'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
       'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
+      'Cache-Control': 'max-age=0',
       'Sec-Fetch-Dest': 'document',
       'Sec-Fetch-Mode': 'navigate',
       'Sec-Fetch-Site': 'none',
       'Sec-Fetch-User': '?1',
       'Upgrade-Insecure-Requests': '1',
     };
+    if (ua === DEFAULT_USER_AGENT) {
+      hdrs['Sec-CH-UA'] = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
+      hdrs['Sec-CH-UA-Mobile'] = '?0';
+      hdrs['Sec-CH-UA-Platform'] = '"Windows"';
+    }
     if (cookieVal) {
       hdrs.Cookie = cookieVal;
     }
@@ -754,7 +796,7 @@ export async function fetchTargetPage(
     solverEndpoint = propSolver;
   }
 
-  if (cachedCf && solverEndpoint) {
+  if (cachedCf) {
     const fastRes = await callGasFetchBridge({
       url: validatedTarget.toString(),
       headers: buildBrowserHeaders(userAgent, cachedCf.cookie),
@@ -770,7 +812,7 @@ export async function fetchTargetPage(
         html: fastHtml,
         finalUrl: fastRes.finalUrl || validatedTarget.toString(),
         cloudflareBlocked: false,
-        viaFlareSolverr: true,
+        viaFlareSolverr: Boolean(solverEndpoint),
       };
     }
     cfSessionCache.delete(targetHost);
@@ -856,9 +898,17 @@ export async function fetchTargetPage(
   let html = res.text ?? '';
   let cfBlocked = isCloudflareChallenge(res.status, res.cfMitigated, html);
 
-  if (!cfBlocked && res.status === 503) {
+  const isTransientStatus =
+    res.status === 429 ||
+    res.status === 502 ||
+    res.status === 503 ||
+    res.status === 504 ||
+    (res.status >= 520 && res.status <= 524);
+  const canRetryChallengedPop = res.status === 403 && !solverEndpoint && !customCookie;
+
+  if ((!cfBlocked && isTransientStatus) || canRetryChallengedPop) {
     const g = globalThis as unknown as { Utilities?: { sleep?: (ms: number) => void } };
-    g.Utilities?.sleep?.(650);
+    g.Utilities?.sleep?.(400);
     res = await callGasFetchBridge({
       url: validatedTarget.toString(),
       headers,

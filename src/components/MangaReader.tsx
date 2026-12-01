@@ -148,23 +148,30 @@ export function MangaReader({
       for (let i = 0; i < remainingUrls.length; i += BATCH_SIZE) {
         if (cancelled) return;
         const batch = remainingUrls.slice(i, i + BATCH_SIZE);
+        let validImages: Array<{ url: string; base64: string }> = [];
         try {
-          const validImages = await fetchPagesBatch(
-            batch,
-            manga.referer || 'https://momon-ga.com/',
-          );
-          if (!cancelled && validImages.length > 0) {
-            setPageImages((prev) => {
-              const next = { ...prev };
-              for (const img of validImages) {
-                next[img.url] = img.base64;
-              }
-              pageImagesRef.current = next;
-              return next;
-            });
-          }
+          validImages = await fetchPagesBatch(batch, manga.referer || 'https://momon-ga.com/');
         } catch {
-          // Individual failed pages can be retried manually or during export
+          validImages = [];
+        }
+        if (!cancelled && validImages.length === 0 && batch.length > 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          if (cancelled) return;
+          try {
+            validImages = await fetchPagesBatch(batch, manga.referer || 'https://momon-ga.com/');
+          } catch {
+            validImages = [];
+          }
+        }
+        if (!cancelled && validImages.length > 0) {
+          setPageImages((prev) => {
+            const next = { ...prev };
+            for (const img of validImages) {
+              next[img.url] = img.base64;
+            }
+            pageImagesRef.current = next;
+            return next;
+          });
         }
       }
       if (!cancelled) {
