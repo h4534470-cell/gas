@@ -1,0 +1,3278 @@
+import crypto from 'node:crypto';
+import type { ExtractedStream, ExtractedVideoDetail } from '../types.ts';
+import {
+  extractStreamsFromHtml,
+  parseGenresFromHtml,
+  parseVideosFromHtml,
+} from '../server/extractor.ts';
+import {
+  attachBase64Thumbnails,
+  bridgeFetchBinary,
+  DEFAULT_USER_AGENT,
+  fetchHkenPage,
+  fetchImageAsBase64,
+  fetchImagesAsBase64Batch,
+  fetchTargetPage,
+  getCfSessionForHost,
+} from './gas_fetcher.ts';
+import type { FetchPageOptions } from './gas_fetcher.ts';
+import { GasScriptCache } from './gas_cache.ts';
+import { sanitizeSlug, validateExternalUrl } from './gas_security.ts';
+import {
+  parseEropuruDetailFromHtml,
+  parseEropuruPageFromHtml,
+  parseHkenDetailPageFromHtml,
+  parseHkenListFromHtml,
+  parseJableDetailFromHtml,
+  parseJableListFromHtml,
+  parseJableRssFromXml,
+  parseMinhDetailFromHtml,
+  parseMinhListFromHtml,
+  parseMomongaDetailFromHtml,
+  parseMomongaListFromHtml,
+  parseNijigazoDetailFromHtml,
+  parseNijigazoListFromHtml,
+  parseNukibooksDetailFromHtml,
+  parseNukibooksListFromHtml,
+  parsePashalismDetailFromHtml,
+  parsePashalismListFromHtml,
+  parsePornhubDetailFromHtml,
+  parsePornhubListFromHtml,
+  parseTwrankDetailFromHtml,
+  parseTwrankListFromHtml,
+  parseXszavDetailFromHtml,
+  parseXszavListFromHtml,
+  parseXvideosDetailFromHtml,
+  parseXvideosListFromHtml,
+} from '../server/site_parsers.ts';
+import {
+  browseMissavViaRecombee,
+  extractVideoCode,
+  lookupMissavMetaViaRecombee,
+  MISSAV_CURATED_GENRES,
+  parse123avDetailFromHtml,
+  parse123avGenresFromHtml,
+  parse123avListFromHtml,
+  parseJavggGenresFromHtml,
+  parseJavggListFromHtml,
+  resolve123avGenreSlug,
+  resolve123avSort,
+  resolveStreamsVia123av,
+  resolveStreamsViaJavgg,
+  stripDisguisedPngHeader,
+} from '../server/missav_resolver.ts';
+import {
+  browseHitomi,
+  fetchHitomiDetail,
+  HITOMI_REFERER,
+} from '../server/hitomi_resolver.ts';
+import {
+  browseMangaraw,
+  fetchMangarawChapterDetail,
+  fetchMangarawGenres,
+  fetchMangarawMangaInfo,
+} from '../server/mangaraw_resolver.ts';
+
+const DEFAULT_PASSWORD_HASH =
+  'pbkdf2$10000$0f7087c41865c3fd0a1f2cc71db094c8$e36f11398ad5e3153e16e6e6d0485cf3c4c37a93f7d612c64afe8a992058a02a';
+
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS_PER_WINDOW = 12;
+
+const siteResponseCache = new GasScriptCache<Record<string, unknown>>('site_v1');
+const loginAttemptCache = new GasScriptCache<number[]>('login_rl_v1');
+
+interface ParsedHlsVariant {
+  label: string;
+  resolution: string;
+  bandwidth: number;
+  url: string;
+}
+
+function parseHlsMasterVariants(manifestText: string, baseUrl: string): ParsedHlsVariant[] {
+  const lines = manifestText.split(/\r?\n/);
+  const variants: ParsedHlsVariant[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+
+    const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+    const resMatch = line.match(/RESOLUTION=(\d+x\d+)/i);
+    const bandwidth = bwMatch ? Number.parseInt(bwMatch[1], 10) : 0;
+    const resolution = resMatch ? resMatch[1] : '';
+
+    let nextUri = '';
+    for (let j = i + 1; j < lines.length; j++) {
+      const candidate = lines[j].trim();
+      if (!candidate || candidate.startsWith('#')) continue;
+      nextUri = candidate;
+      break;
+    }
+
+    if (!nextUri) continue;
+    try {
+      const absUrl = new URL(nextUri, baseUrl).toString();
+      const height = resolution.includes('x') ? `${resolution.split('x')[1]}p` : '';
+      const label = height
+        ? `${height} (${resolution})`
+        : bandwidth > 0
+          ? `${Math.round(bandwidth / 1000)} kbps`
+          : 'Stream';
+      variants.push({ label, resolution, bandwidth, url: absUrl });
+    } catch {
+      // Ignore malformed URI
+    }
+  }
+
+  return variants.sort((a, b) => b.bandwidth - a.bandwidth);
+}
+
+interface GasScriptProperties {
+  getProperty(key: string): string | null;
+  setProperty(key: string, value: string): void;
+}
+
+function getScriptProps(): GasScriptProperties | null {
+  try {
+    const g = globalThis as unknown as {
+      PropertiesService?: { getScriptProperties?: () => GasScriptProperties };
+    };
+    return g.PropertiesService?.getScriptProperties?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+let cachedSessionSecret = '';
+
+function getSessionSecret(): string {
+  if (cachedSessionSecret) return cachedSessionSecret;
+  const props = getScriptProps();
+  const stored = (props?.getProperty('SESSION_SECRET') || '').trim();
+  if (stored) {
+    cachedSessionSecret = stored;
+    return stored;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    props?.setProperty('SESSION_SECRET', generated);
+  } catch {
+    // ignore read-only property context
+  }
+  cachedSessionSecret = generated;
+  return generated;
+}
+
+function getActivePasswordHash(): string {
+  const props = getScriptProps();
+  const stored = (props?.getProperty('APP_PASSWORD_HASH') || '').trim();
+  return stored || DEFAULT_PASSWORD_HASH;
+}
+
+function getRateLimitKey(reqIp?: string): string {
+  if (reqIp && reqIp !== 'unknown') return reqIp;
+  try {
+    const g = globalThis as unknown as {
+      Session?: { getTemporaryActiveUserKey?: () => string };
+    };
+    const key = g.Session?.getTemporaryActiveUserKey?.();
+    if (key) return `gas:${key}`;
+  } catch {
+    // ignore
+  }
+  return 'gas_default_user';
+}
+
+function isRateLimited(ipKey: string): boolean {
+  const now = Date.now();
+  const existing = loginAttemptCache.get(ipKey)?.value ?? [];
+  const recent = existing.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+  if (recent.length > 0) {
+    loginAttemptCache.set(ipKey, recent, LOGIN_WINDOW_MS, LOGIN_WINDOW_MS);
+  } else {
+    loginAttemptCache.delete(ipKey);
+  }
+  return recent.length >= MAX_LOGIN_ATTEMPTS_PER_WINDOW;
+}
+
+function recordFailedLogin(ipKey: string): void {
+  const now = Date.now();
+  const existing = loginAttemptCache.get(ipKey)?.value ?? [];
+  const recent = existing.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+  recent.push(now);
+  loginAttemptCache.set(ipKey, recent, LOGIN_WINDOW_MS, LOGIN_WINDOW_MS);
+}
+
+function verifyPasswordHash(password: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2') return false;
+  const iterations = Number.parseInt(parts[1], 10);
+  const saltHex = parts[2];
+  const expectedHex = parts[3];
+  if (!Number.isFinite(iterations) || iterations < 1000 || !saltHex || !expectedHex) {
+    return false;
+  }
+  try {
+    const derived = crypto.pbkdf2Sync(
+      password,
+      Buffer.from(saltHex, 'hex'),
+      iterations,
+      32,
+      'sha256',
+    );
+    const expected = Buffer.from(expectedHex, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function issueAuthToken(): string {
+  const exp = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const payload = Buffer.from(JSON.stringify({ exp, nonce }), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthToken(token: string): boolean {
+  const dot = token.indexOf('.');
+  if (dot <= 0) return false;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  if (!payload || !sig) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payload)
+    .digest('base64url');
+  try {
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      exp?: number;
+    };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  name: string,
+): string {
+  if (!headers) return '';
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) {
+      return typeof v === 'string' ? v : String(v ?? '');
+    }
+  }
+  return '';
+}
+
+function extractToken(headers?: Record<string, string>): string {
+  const auth = getHeaderCaseInsensitive(headers, 'authorization');
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+function readFetcherOptions(headers?: Record<string, string>): FetchPageOptions {
+  const flareSolverrUrl = getHeaderCaseInsensitive(headers, 'x-flaresolverr-url') || undefined;
+  const cookie = getHeaderCaseInsensitive(headers, 'x-custom-cookie') || undefined;
+  const userAgent = getHeaderCaseInsensitive(headers, 'x-custom-ua') || undefined;
+  return { flareSolverrUrl, cookie, userAgent };
+}
+
+function applyStreamHostHeaders(
+  headers: Record<string, string>,
+  rawUrl: string,
+  explicitReferer?: string,
+): void {
+  try {
+    if (explicitReferer) {
+      const refUrl = new URL(explicitReferer);
+      if (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') {
+        headers.Referer = `${refUrl.origin}/`;
+        headers.Origin = refUrl.origin;
+        return;
+      }
+    }
+  } catch {
+    // fallback to host detection
+  }
+  try {
+    const targetHost = new URL(rawUrl).hostname.toLowerCase();
+    if (
+      targetHost.includes('surrit.com') ||
+      targetHost.includes('nineyu.com') ||
+      targetHost.includes('njavtv.com')
+    ) {
+      headers.Referer = 'https://njavtv.com/';
+      headers.Origin = 'https://njavtv.com';
+    } else if (targetHost.includes('missav')) {
+      headers.Referer = 'https://missav.ws/';
+      headers.Origin = 'https://missav.ws';
+    } else if (targetHost.includes('xvideos')) {
+      headers.Referer = 'https://www.xvideos.com/';
+      headers.Origin = 'https://www.xvideos.com';
+    } else if (targetHost.includes('jable.tv')) {
+      headers.Referer = 'https://jable.tv/';
+      headers.Origin = 'https://jable.tv';
+    } else if (targetHost.includes('xsz-av.com')) {
+      headers.Referer = 'https://jp.xsz-av.com/';
+      headers.Origin = 'https://jp.xsz-av.com';
+    } else if (targetHost.includes('niji-gazo.com')) {
+      headers.Referer = 'https://niji-gazo.com/';
+      headers.Origin = 'https://niji-gazo.com';
+    } else if (
+      targetHost.includes('f4splay') ||
+      targetHost.includes('f4stream') ||
+      targetHost.includes('f4jav') ||
+      targetHost.includes('.f4s.') ||
+      targetHost.endsWith('.f4s.top') ||
+      targetHost === 'f4s.top'
+    ) {
+      headers.Referer = 'https://f4jav.xyz/';
+      headers.Origin = 'https://f4jav.xyz';
+    } else if (targetHost.includes('earnvid') || targetHost.includes('streamhg')) {
+      headers.Referer = `https://${targetHost}/`;
+      headers.Origin = `https://${targetHost}`;
+    } else if (
+      targetHost.includes('sadie-shop') ||
+      targetHost.includes('skylar-shop') ||
+      targetHost.includes('wildfreespirit') ||
+      targetHost.includes('deepfreespace') ||
+      targetHost.includes('parker-shop') ||
+      targetHost.includes('hannah-store') ||
+      targetHost.includes('strongtrueheart') ||
+      /\/oo\d+\//i.test(rawUrl)
+    ) {
+      headers.Referer = 'https://sadie-shop.site/';
+      headers.Origin = 'https://sadie-shop.site';
+    }
+  } catch {
+    // ignore malformed URL
+  }
+}
+
+async function bridgeFetchText(
+  url: string,
+  headers: Record<string, string> = {},
+): Promise<{ ok: boolean; status: number; text: string; finalUrl?: string }> {
+  const res = await bridgeFetchBinary(
+    url,
+    { 'User-Agent': DEFAULT_USER_AGENT, Accept: '*/*', ...headers },
+    { timeoutSec: 12, maxBytes: 4 * 1024 * 1024 },
+  );
+  return {
+    ok: res.ok,
+    status: res.status,
+    text: res.buffer.toString('utf8'),
+    finalUrl: res.finalUrl,
+  };
+}
+
+async function resolvePornhubDetailWithFallback(
+  targetUrl: string,
+  initialHtml: string,
+  finalUrl: string,
+  opts: FetchPageOptions,
+) {
+  let detail = parsePornhubDetailFromHtml(initialHtml, finalUrl);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const primary = detail.streams[0];
+    if (!primary) break;
+    if (!primary.url.includes('hv-h.phncdn.com')) break;
+    const probe = await bridgeFetchBinary(
+      primary.url,
+      { 'User-Agent': opts.userAgent?.trim() || DEFAULT_USER_AGENT, Accept: '*/*' },
+      { timeoutSec: 6, maxBytes: 512 * 1024 },
+    );
+    if (probe.ok) break;
+    const retryRes = await fetchTargetPage(targetUrl, opts);
+    if (!retryRes.ok) break;
+    detail = parsePornhubDetailFromHtml(retryRes.html, retryRes.finalUrl);
+  }
+  return detail;
+}
+
+function rewriteM3u8Manifest(
+  manifestText: string,
+  baseUrl: string,
+  explicitReferer?: string,
+): string {
+  const refSuffix = explicitReferer ? `&ref=${encodeURIComponent(explicitReferer)}` : '';
+  const toProxyUrl = (rawRef: string, isAttributeUri = false): string => {
+    try {
+      const abs = new URL(rawRef.trim(), baseUrl).toString();
+      const lower = abs.toLowerCase();
+      const extHint = isAttributeUri
+        ? ''
+        : lower.includes('.m3u8')
+          ? '&ext=.m3u8'
+          : '&ext=.ts';
+      return `/api/hls-proxy?url=${encodeURIComponent(abs)}${extHint}${refSuffix}`;
+    } catch {
+      return rawRef;
+    }
+  };
+
+  return manifestText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/gi, (_m, uriValue: string) => {
+          return `URI="${toProxyUrl(uriValue, true)}"`;
+        });
+      }
+      return toProxyUrl(trimmed, false);
+    })
+    .join('\n');
+}
+
+export interface GasApiRequest {
+  method?: string;
+  path?: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  ip?: string;
+}
+
+export interface GasApiResponse {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  bodyText: string;
+  json?: unknown;
+}
+
+function makeJsonResponse(status: number, payload: unknown): GasApiResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    bodyText: JSON.stringify(payload),
+    json: payload,
+  };
+}
+
+type CachedOutcome =
+  | { ok: true; payload: Record<string, unknown>; skipCache?: boolean }
+  | { ok: false; status?: number; payload: Record<string, unknown> };
+
+async function respondWithSiteCache(
+  query: URLSearchParams,
+  opts: {
+    cacheKey: string;
+    ttlMs: number;
+    staleGraceMs?: number;
+    errorStatus?: number;
+    defaultError?: string;
+  },
+  loader: () => Promise<CachedOutcome>,
+): Promise<GasApiResponse> {
+  const forceRefresh = (query.get('refresh') ?? '') === '1';
+  const existing = siteResponseCache.get(opts.cacheKey);
+
+  if (!forceRefresh && existing?.fresh) {
+    return makeJsonResponse(200, {
+      ...existing.value,
+      cached: true,
+      cachedAt: existing.cachedAt,
+    });
+  }
+
+  try {
+    const outcome = await siteResponseCache.coalesce(opts.cacheKey, loader);
+    if (outcome.ok) {
+      if (!outcome.skipCache) {
+        siteResponseCache.set(
+          opts.cacheKey,
+          outcome.payload,
+          opts.ttlMs,
+          opts.staleGraceMs ?? opts.ttlMs * 6,
+        );
+      }
+      return makeJsonResponse(200, {
+        ...outcome.payload,
+        cached: false,
+      });
+    }
+
+    if (existing) {
+      return makeJsonResponse(200, {
+        ...existing.value,
+        cached: true,
+        stale: true,
+        cachedAt: existing.cachedAt,
+      });
+    }
+
+    return makeJsonResponse(outcome.status ?? 200, outcome.payload);
+  } catch (err) {
+    if (existing) {
+      return makeJsonResponse(200, {
+        ...existing.value,
+        cached: true,
+        stale: true,
+        cachedAt: existing.cachedAt,
+      });
+    }
+    return makeJsonResponse(opts.errorStatus ?? 400, {
+      ok: false,
+      error: err instanceof Error ? err.message : (opts.defaultError ?? '取得に失敗しました'),
+    });
+  }
+}
+
+export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse> {
+  const method = String(req.method || 'GET').toUpperCase();
+  const rawPath = String(req.path || '/api/health').trim();
+  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const qIndex = normalizedPath.indexOf('?');
+  const pathname = qIndex >= 0 ? normalizedPath.slice(0, qIndex) : normalizedPath;
+  const query = new URLSearchParams(qIndex >= 0 ? normalizedPath.slice(qIndex + 1) : '');
+  const reqHeaders = req.headers ?? {};
+
+  let parsedBody: Record<string, unknown> = {};
+  if (typeof req.body === 'string' && req.body.trim()) {
+    try {
+      parsedBody = JSON.parse(req.body) as Record<string, unknown>;
+    } catch {
+      parsedBody = {};
+    }
+  } else if (req.body && typeof req.body === 'object') {
+    parsedBody = req.body as Record<string, unknown>;
+  }
+
+  // Health
+  if (method === 'GET' && pathname === '/api/health') {
+    const props = getScriptProps();
+    return makeJsonResponse(200, {
+      ok: true,
+      hasServerFlareSolverr: Boolean((props?.getProperty('FLARESOLVERR_URL') || '').trim()),
+    });
+  }
+
+  // Auth login
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    const ipKey = getRateLimitKey(req.ip);
+    if (isRateLimited(ipKey)) {
+      return makeJsonResponse(429, {
+        ok: false,
+        error: '試行回数が上限に達しました。しばらくしてからお試しください。',
+      });
+    }
+    const password = typeof parsedBody.password === 'string' ? parsedBody.password : '';
+    if (!password || !verifyPasswordHash(password, getActivePasswordHash())) {
+      recordFailedLogin(ipKey);
+      return makeJsonResponse(401, { ok: false, error: 'パスワードが正しくありません。' });
+    }
+    const token = issueAuthToken();
+    return makeJsonResponse(200, { ok: true, token });
+  }
+
+  // Auth verify
+  if (method === 'GET' && pathname === '/api/auth/verify') {
+    const token = extractToken(reqHeaders);
+    const valid = Boolean(token && verifyAuthToken(token));
+    if (!valid) {
+      return makeJsonResponse(401, { ok: false });
+    }
+    return makeJsonResponse(200, { ok: true });
+  }
+
+  // Bearer token protection for all /api routes except allowed public paths
+  if (
+    pathname.startsWith('/api/') &&
+    pathname !== '/api/health' &&
+    !pathname.startsWith('/api/auth/') &&
+    pathname !== '/api/hls-proxy' &&
+    pathname !== '/api/image-proxy'
+  ) {
+    const token = extractToken(reqHeaders);
+    if (!token || !verifyAuthToken(token)) {
+      return makeJsonResponse(401, { ok: false, error: '認証が必要です' });
+    }
+  }
+
+  // njavtv genres
+  if (method === 'GET' && pathname === '/api/genres') {
+    return respondWithSiteCache(
+      query,
+      {
+        cacheKey: 'njavtv:genres',
+        ttlMs: 20 * 60 * 1000,
+        staleGraceMs: 2 * 60 * 60 * 1000,
+        defaultError: 'ジャンルの取得に失敗しました',
+      },
+      async () => {
+        const opts = readFetcherOptions(reqHeaders);
+        const result = await fetchTargetPage('https://njavtv.com/ja/genres', opts);
+
+        if (!result.ok) {
+          const avRes = await fetchTargetPage('https://123av.com/ja/genres', {
+            ...opts,
+            allowedHosts: ['123av.com', 'www.123av.com'],
+          });
+          if (avRes.ok) {
+            const genres = parse123avGenresFromHtml(avRes.html);
+            if (genres.length > 0) {
+              return { ok: true, payload: { ok: true, viaFlareSolverr: false, genres } };
+            }
+          }
+          const javggRes = await fetchTargetPage('https://javgg.net/jav/', {
+            ...opts,
+            allowedHosts: ['javgg.net', 'www.javgg.net'],
+          });
+          if (javggRes.ok) {
+            const genres = parseJavggGenresFromHtml(javggRes.html);
+            return {
+              ok: true,
+              skipCache: genres.length === 0,
+              payload: { ok: true, viaFlareSolverr: false, genres },
+            };
+          }
+          return {
+            ok: true,
+            payload: { ok: true, viaFlareSolverr: false, genres: MISSAV_CURATED_GENRES },
+          };
+        }
+
+        const genres = parseGenresFromHtml(result.html);
+        return {
+          ok: true,
+          skipCache: genres.length === 0,
+          payload: {
+            ok: true,
+            viaFlareSolverr: result.viaFlareSolverr,
+            genres,
+          },
+        };
+      },
+    );
+  }
+
+  // njavtv genre list
+  if (method === 'GET' && pathname.startsWith('/api/genres/')) {
+    try {
+      const rawSlugEncoded = pathname.slice('/api/genres/'.length);
+      let rawSlug = rawSlugEncoded;
+      try {
+        rawSlug = decodeURIComponent(rawSlugEncoded);
+      } catch {
+        // keep raw
+      }
+      const slug = sanitizeSlug(rawSlug);
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+      const sort = (query.get('sort') ?? '').trim();
+
+      const target = new URL(`https://njavtv.com/ja/genres/${encodeURIComponent(slug)}`);
+      if (page > 1) target.searchParams.set('page', String(page));
+      if (sort && /^[a-zA-Z0-9_-]{1,32}$/.test(sort)) {
+        target.searchParams.set('sort', sort);
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `njavtv:genre:${slug}:p${page}:s=${sort}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: '動画一覧の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(target.toString(), opts);
+
+          if (!result.ok) {
+            const avSlug = resolve123avGenreSlug(slug);
+            const avUrl = new URL(`https://123av.com/ja/genres/${encodeURIComponent(avSlug)}`);
+            if (page > 1) avUrl.searchParams.set('page', String(page));
+            const avSort = resolve123avSort(sort);
+            if (avSort && /^[a-zA-Z0-9_-]{1,32}$/.test(avSort)) {
+              avUrl.searchParams.set('sort', avSort);
+            }
+            const avRes = await fetchTargetPage(avUrl.toString(), {
+              ...opts,
+              allowedHosts: ['123av.com', 'www.123av.com'],
+            });
+            if (avRes.ok) {
+              const parsedAv = parse123avListFromHtml(avRes.html, page);
+              if (parsedAv.videos.length > 0) {
+                const videosWithBase64 = await attachBase64Thumbnails(
+                  parsedAv.videos,
+                  8,
+                  'https://123av.com/',
+                );
+                return {
+                  ok: true,
+                  payload: {
+                    ok: true,
+                    viaFlareSolverr: false,
+                    viaFallback: true,
+                    videos: videosWithBase64,
+                    pagination: parsedAv.pagination,
+                  },
+                };
+              }
+            }
+
+            const recombeeGenre = await browseMissavViaRecombee({
+              mode: 'genre',
+              slug,
+              page,
+              sort,
+            });
+            if (recombeeGenre.videos.length > 0) {
+              const videosWithBase64 = await attachBase64Thumbnails(
+                recombeeGenre.videos,
+                8,
+                'https://njavtv.com/',
+              );
+              return {
+                ok: true,
+                payload: {
+                  ok: true,
+                  viaFlareSolverr: false,
+                  viaRecombee: true,
+                  videos: videosWithBase64,
+                  pagination: recombeeGenre.pagination,
+                },
+              };
+            }
+
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: target.toString(),
+              },
+            };
+          }
+
+          const parsed = parseVideosFromHtml(result.html, page);
+          const videosWithBase64 = await attachBase64Thumbnails(
+            parsed.videos,
+            8,
+            'https://njavtv.com/',
+          );
+          return {
+            ok: true,
+            skipCache: videosWithBase64.length === 0,
+            payload: {
+              ok: true,
+              viaFlareSolverr: result.viaFlareSolverr,
+              videos: videosWithBase64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '動画一覧の取得に失敗しました',
+      });
+    }
+  }
+
+  // njavtv search
+  if (method === 'GET' && pathname === '/api/search') {
+    try {
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+      const sort = (query.get('sort') ?? '').trim();
+
+      if (!q) {
+        return makeJsonResponse(400, { ok: false, error: '検索キーワードを入力してください' });
+      }
+
+      const target = new URL(`https://njavtv.com/ja/search/${encodeURIComponent(q)}`);
+      if (page > 1) target.searchParams.set('page', String(page));
+      if (sort && /^[a-zA-Z0-9_-]{1,32}$/.test(sort)) {
+        target.searchParams.set('sort', sort);
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `njavtv:search:q=${q}:p${page}:s=${sort}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: '検索に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const propSolver = (getScriptProps()?.getProperty('FLARESOLVERR_URL') || '').trim();
+          const hasSolver = Boolean(opts.flareSolverrUrl?.trim() || propSolver);
+          if (hasSolver) {
+            const result = await fetchTargetPage(target.toString(), opts);
+            if (result.ok) {
+              const parsed = parseVideosFromHtml(result.html, page);
+              const videosWithBase64 = await attachBase64Thumbnails(
+                parsed.videos,
+                8,
+                'https://njavtv.com/',
+              );
+              return {
+                ok: true,
+                payload: {
+                  ok: true,
+                  viaFlareSolverr: result.viaFlareSolverr,
+                  videos: videosWithBase64,
+                  pagination: parsed.pagination,
+                },
+              };
+            }
+          }
+
+          const recombeeSearch = await browseMissavViaRecombee({
+            mode: 'search',
+            q,
+            page,
+            sort,
+          });
+          if (recombeeSearch.videos.length > 0) {
+            const videosWithBase64 = await attachBase64Thumbnails(
+              recombeeSearch.videos,
+              8,
+              'https://missav.ws/',
+            );
+            return {
+              ok: true,
+              payload: {
+                ok: true,
+                viaFlareSolverr: false,
+                viaRecombee: true,
+                videos: videosWithBase64,
+                pagination: recombeeSearch.pagination,
+              },
+            };
+          }
+
+          const avSearchUrl = new URL('https://123av.com/ja/search');
+          avSearchUrl.searchParams.set('keyword', q);
+          if (page > 1) avSearchUrl.searchParams.set('page', String(page));
+          const avRes = await fetchTargetPage(avSearchUrl.toString(), {
+            ...opts,
+            allowedHosts: ['123av.com', 'www.123av.com'],
+          });
+          if (avRes.ok) {
+            const parsedAv = parse123avListFromHtml(avRes.html, page);
+            if (parsedAv.videos.length > 0) {
+              const videosWithBase64 = await attachBase64Thumbnails(
+                parsedAv.videos,
+                8,
+                'https://123av.com/',
+              );
+              return {
+                ok: true,
+                payload: {
+                  ok: true,
+                  viaFlareSolverr: false,
+                  viaFallback: true,
+                  videos: videosWithBase64,
+                  pagination: parsedAv.pagination,
+                },
+              };
+            }
+          }
+
+          const javggSearchUrl = new URL('https://javgg.net/');
+          javggSearchUrl.searchParams.set('s', q);
+          if (page > 1) {
+            javggSearchUrl.pathname = `/page/${page}/`;
+          }
+          const javggRes = await fetchTargetPage(javggSearchUrl.toString(), {
+            ...opts,
+            allowedHosts: ['javgg.net', 'www.javgg.net'],
+          });
+          if (javggRes.ok) {
+            const parsedJavgg = parseJavggListFromHtml(javggRes.html, page);
+            const videosWithBase64 = await attachBase64Thumbnails(
+              parsedJavgg.videos,
+              8,
+              'https://javgg.net/',
+            );
+            return {
+              ok: true,
+              payload: {
+                ok: true,
+                viaFlareSolverr: false,
+                viaFallback: true,
+                videos: videosWithBase64,
+                pagination: parsedJavgg.pagination,
+              },
+            };
+          }
+
+          return {
+            ok: true,
+            skipCache: true,
+            payload: {
+              ok: true,
+              viaFlareSolverr: false,
+              videos: [],
+              pagination: { currentPage: page, hasNext: false, hasPrev: page > 1 },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '検索に失敗しました',
+      });
+    }
+  }
+
+  // 1. MissAV
+  if (method === 'GET' && pathname === '/api/sites/missav/browse') {
+    try {
+      const mode = (query.get('mode') ?? 'genres').trim();
+      const rawSlug = (query.get('slug') ?? '').trim();
+      const q = (query.get('q') ?? '').trim();
+      const sort = (query.get('sort') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl = `https://missav.ws/ja/genres?page=${page}`;
+      if (mode === 'search' && q) {
+        const u = new URL(`https://missav.ws/ja/search/${encodeURIComponent(q)}`);
+        if (page > 1) u.searchParams.set('page', String(page));
+        if (sort && /^[a-zA-Z0-9_-]{1,32}$/.test(sort)) u.searchParams.set('sort', sort);
+        targetUrl = u.toString();
+      } else if (mode === 'genre' && rawSlug) {
+        const slug = sanitizeSlug(rawSlug);
+        const u = new URL(`https://missav.ws/ja/genres/${encodeURIComponent(slug)}`);
+        if (page > 1) u.searchParams.set('page', String(page));
+        if (sort && /^[a-zA-Z0-9_-]{1,32}$/.test(sort)) u.searchParams.set('sort', sort);
+        targetUrl = u.toString();
+      } else {
+        const u = new URL('https://missav.ws/ja/genres');
+        u.searchParams.set('page', String(page));
+        if (sort && /^[a-zA-Z0-9_-]{1,32}$/.test(sort)) u.searchParams.set('sort', sort);
+        targetUrl = u.toString();
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `missav:m=${mode}:slug=${rawSlug}:q=${q}:s=${sort}:p${page}`,
+          ttlMs: mode === 'genres' ? 10 * 60 * 1000 : 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'MissAV の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const propSolver = (getScriptProps()?.getProperty('FLARESOLVERR_URL') || '').trim();
+          const hasSolver = Boolean(opts.flareSolverrUrl?.trim() || propSolver);
+          if (hasSolver) {
+            const result = await fetchTargetPage(targetUrl, {
+              ...opts,
+              allowedHosts: [
+                'missav.ws',
+                'www.missav.ws',
+                'missav.ai',
+                'www.missav.ai',
+                'missav.com',
+                'www.missav.com',
+              ],
+            });
+            if (result.ok) {
+              const genres = parseGenresFromHtml(result.html, 'https://missav.ws');
+              const parsed = parseVideosFromHtml(result.html, page, 'https://missav.ws');
+              const videosWithBase64 = await attachBase64Thumbnails(
+                parsed.videos,
+                8,
+                'https://missav.ws/',
+              );
+              return {
+                ok: true,
+                skipCache: videosWithBase64.length === 0 && !q,
+                payload: {
+                  ok: true,
+                  viaFlareSolverr: result.viaFlareSolverr,
+                  genres,
+                  videos: videosWithBase64,
+                  pagination: parsed.pagination,
+                  targetUrl: result.finalUrl,
+                },
+              };
+            }
+          }
+
+          const recombeeData = await browseMissavViaRecombee({
+            mode,
+            slug: rawSlug,
+            q,
+            page,
+            sort,
+          });
+          const videosWithBase64 = await attachBase64Thumbnails(
+            recombeeData.videos,
+            8,
+            'https://missav.ws/',
+          );
+
+          return {
+            ok: true,
+            skipCache: videosWithBase64.length === 0 && !q,
+            payload: {
+              ok: true,
+              viaFlareSolverr: false,
+              viaRecombee: true,
+              genres: recombeeData.genres,
+              videos: videosWithBase64,
+              pagination: recombeeData.pagination,
+              targetUrl,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'MissAV の取得に失敗しました',
+      });
+    }
+  }
+
+  // 2. Twrank
+  if (method === 'GET' && pathname === '/api/sites/twrank/list') {
+    try {
+      const period = (query.get('period') ?? 'daily').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let target: URL;
+      if (period === 'new') {
+        target = new URL('https://twrank.net/new');
+      } else {
+        target = new URL('https://twrank.net/');
+        if (period === 'weekly' || period === 'monthly' || period === 'daily') {
+          target.searchParams.set('period', period);
+        }
+      }
+      if (page > 1) {
+        target.searchParams.set('page', String(page));
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `twrank:period=${period}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'twrank.net の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(target.toString(), {
+            ...opts,
+            allowedHosts: ['twrank.net', 'www.twrank.net'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: target.toString(),
+              },
+            };
+          }
+
+          const parsed = parseTwrankListFromHtml(result.html, page);
+          const videosWithBase64 = await attachBase64Thumbnails(
+            parsed.videos,
+            8,
+            'https://twrank.net/',
+          );
+          return {
+            ok: true,
+            skipCache: videosWithBase64.length === 0,
+            payload: {
+              ok: true,
+              videos: videosWithBase64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'twrank.net の取得に失敗しました',
+      });
+    }
+  }
+
+  // 3. Pornhub JP
+  if (method === 'GET' && pathname === '/api/sites/pornhub/list') {
+    try {
+      const q = (query.get('q') ?? '').trim();
+      const sort = (query.get('sort') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let target: URL;
+      if (q) {
+        target = new URL('https://jp.pornhub.com/video/search');
+        target.searchParams.set('search', q);
+        if (sort && /^[a-zA-Z]{1,10}$/.test(sort)) target.searchParams.set('o', sort);
+        if (page > 1) target.searchParams.set('page', String(page));
+      } else if (sort && /^[a-zA-Z]{1,10}$/.test(sort)) {
+        target = new URL('https://jp.pornhub.com/video');
+        target.searchParams.set('o', sort);
+        if (page > 1) target.searchParams.set('page', String(page));
+      } else {
+        target = new URL(page > 1 ? 'https://jp.pornhub.com/video' : 'https://jp.pornhub.com/');
+        if (page > 1) target.searchParams.set('page', String(page));
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `pornhub:q=${q}:s=${sort}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'Pornhub の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(target.toString(), {
+            ...opts,
+            allowedHosts: ['jp.pornhub.com', 'www.pornhub.com', 'pornhub.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: target.toString(),
+              },
+            };
+          }
+
+          const parsed = parsePornhubListFromHtml(result.html, page);
+          const videosWithBase64 = await attachBase64Thumbnails(
+            parsed.videos,
+            8,
+            'https://jp.pornhub.com/',
+          );
+          return {
+            ok: true,
+            skipCache: videosWithBase64.length === 0 && !q,
+            payload: {
+              ok: true,
+              videos: videosWithBase64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Pornhub の取得に失敗しました',
+      });
+    }
+  }
+
+  // 4. momon-ga
+  if (method === 'GET' && pathname === '/api/sites/momon-ga/list') {
+    try {
+      const category = (query.get('category') ?? 'chin').trim();
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let basePath = '/cartoonist/chin/';
+      if (category === 'fanzine') basePath = '/fanzine/';
+      else if (category === 'magazine') basePath = '/magazine/';
+      else if (category === 'trend') basePath = '/trend/';
+      else if (category === 'popularity') basePath = '/popularity/';
+      else if (category === 'rated') basePath = '/rated/';
+
+      let targetUrl: string;
+      if (q) {
+        const u = new URL('https://momon-ga.com/');
+        u.searchParams.set('s', q);
+        if (page > 1) u.searchParams.set('paged', String(page));
+        targetUrl = u.toString();
+      } else {
+        targetUrl =
+          page > 1
+            ? `https://momon-ga.com${basePath}page/${page}/`
+            : `https://momon-ga.com${basePath}`;
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `momonga:list:cat=${category}:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'momon-ga の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['momon-ga.com', 'www.momon-ga.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl,
+              },
+            };
+          }
+
+          const parsed = parseMomongaListFromHtml(result.html, page);
+          const itemsWithBase64 = await attachBase64Thumbnails(
+            parsed.items,
+            8,
+            'https://momon-ga.com/',
+          );
+          return {
+            ok: true,
+            skipCache: itemsWithBase64.length === 0 && !q,
+            payload: {
+              ok: true,
+              items: itemsWithBase64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'momon-ga の取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/momon-ga/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      if (!rawUrl) {
+        return makeJsonResponse(400, { ok: false, error: '漫画ページの URL を指定してください' });
+      }
+
+      const validated = await validateExternalUrl(rawUrl, {
+        allowedHosts: ['momon-ga.com', 'www.momon-ga.com'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `momonga:detail:${validated.toString()}`,
+          ttlMs: 15 * 60 * 1000,
+          staleGraceMs: 60 * 60 * 1000,
+          defaultError: '漫画ページの解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['momon-ga.com', 'www.momon-ga.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const detail = parseMomongaDetailFromHtml(result.html, result.finalUrl);
+          const initialImages = await fetchImagesAsBase64Batch(
+            detail.pageUrls.slice(0, 10),
+            'https://momon-ga.com/',
+            8,
+          );
+
+          return {
+            ok: true,
+            skipCache: detail.pageUrls.length === 0,
+            payload: {
+              ok: true,
+              manga: {
+                ...detail,
+                referer: 'https://momon-ga.com/',
+                initialImages,
+              },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '漫画ページの解析に失敗しました',
+      });
+    }
+  }
+
+  // 5. Pashalism
+  if (method === 'GET' && pathname === '/api/sites/pashalism/list') {
+    try {
+      const category = (query.get('category') ?? '').trim();
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl = 'https://pashalism.com/';
+      if (q) {
+        const u = new URL(
+          page > 1 ? `https://pashalism.com/page/${page}/` : 'https://pashalism.com/',
+        );
+        u.searchParams.set('s', q);
+        targetUrl = u.toString();
+      } else if (category && /^[a-zA-Z0-9_/-]{1,80}$/.test(category)) {
+        const cleanCat = category.replace(/^\/+|\/+$/g, '');
+        targetUrl =
+          page > 1
+            ? `https://pashalism.com/category/${cleanCat}/page/${page}/`
+            : `https://pashalism.com/category/${cleanCat}/`;
+      } else if (page > 1) {
+        targetUrl = `https://pashalism.com/page/${page}/`;
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `pashalism:list:cat=${category}:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'ぱしゃりずむの取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['pashalism.com', 'www.pashalism.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl,
+              },
+            };
+          }
+
+          const parsed = parsePashalismListFromHtml(result.html, page);
+          const itemsWithBase64 = await attachBase64Thumbnails(
+            parsed.items,
+            8,
+            'https://pashalism.com/',
+          );
+          return {
+            ok: true,
+            skipCache: itemsWithBase64.length === 0 && !q,
+            payload: {
+              ok: true,
+              items: itemsWithBase64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'ぱしゃりずむの取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/pashalism/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      if (!rawUrl) {
+        return makeJsonResponse(400, { ok: false, error: '記事 URL を指定してください' });
+      }
+
+      const validated = await validateExternalUrl(rawUrl, {
+        allowedHosts: ['pashalism.com', 'www.pashalism.com'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `pashalism:detail:${validated.toString()}`,
+          ttlMs: 15 * 60 * 1000,
+          staleGraceMs: 60 * 60 * 1000,
+          defaultError: '記事画像の解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['pashalism.com', 'www.pashalism.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const detail = parsePashalismDetailFromHtml(result.html, result.finalUrl);
+          const initialImages = await fetchImagesAsBase64Batch(
+            detail.pageUrls.slice(0, 10),
+            'https://pashalism.com/',
+            8,
+          );
+
+          return {
+            ok: true,
+            skipCache: detail.pageUrls.length === 0,
+            payload: {
+              ok: true,
+              manga: {
+                ...detail,
+                referer: 'https://pashalism.com/',
+                initialImages,
+              },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '記事画像の解析に失敗しました',
+      });
+    }
+  }
+
+  // 6. Eropuru
+  if (method === 'GET' && pathname === '/api/sites/eropuru/list') {
+    try {
+      const rawPathParam = (query.get('path') ?? '/').trim();
+      const page = Math.max(1, Number.parseInt(query.get('p') ?? '1', 10) || 1);
+      const sort = (query.get('s') ?? '').trim();
+
+      const safePath = rawPathParam.startsWith('https://')
+        ? rawPathParam
+        : `https://www.eropuru.com${rawPathParam.startsWith('/') ? rawPathParam : `/${rawPathParam}`}`;
+      const validated = await validateExternalUrl(safePath, {
+        allowedHosts: ['www.eropuru.com', 'eropuru.com'],
+        requireHttps: true,
+      });
+      if (page > 1) validated.searchParams.set('p', String(page));
+      if (sort && /^[1-4]$/.test(sort)) validated.searchParams.set('s', sort);
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `eropuru:list:${validated.toString()}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'エロプルの取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['www.eropuru.com', 'eropuru.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const parsed = parseEropuruPageFromHtml(result.html, result.finalUrl, page);
+          const [collectionsWithB64, itemsWithB64] = await Promise.all([
+            attachBase64Thumbnails(parsed.collections.slice(0, 36), 8, 'https://www.eropuru.com/'),
+            attachBase64Thumbnails(parsed.items, 8, 'https://www.eropuru.com/'),
+          ]);
+
+          return {
+            ok: true,
+            skipCache: collectionsWithB64.length === 0 && itemsWithB64.length === 0,
+            payload: {
+              ok: true,
+              pageTitle: parsed.pageTitle,
+              currentPath: new URL(result.finalUrl).pathname,
+              collections: collectionsWithB64,
+              items: itemsWithB64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'エロプルの取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/eropuru/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      if (!rawUrl) {
+        return makeJsonResponse(400, { ok: false, error: '作品ページ URL を指定してください' });
+      }
+
+      const validated = await validateExternalUrl(rawUrl, {
+        allowedHosts: ['www.eropuru.com', 'eropuru.com'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `eropuru:detail:${validated.toString()}`,
+          ttlMs: 15 * 60 * 1000,
+          staleGraceMs: 60 * 60 * 1000,
+          defaultError: 'エロプル画像の解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['www.eropuru.com', 'eropuru.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const detail = parseEropuruDetailFromHtml(result.html, result.finalUrl);
+          const initialImages = await fetchImagesAsBase64Batch(
+            detail.pageUrls.slice(0, 10),
+            'https://www.eropuru.com/',
+            8,
+          );
+
+          return {
+            ok: true,
+            skipCache: detail.pageUrls.length === 0,
+            payload: {
+              ok: true,
+              manga: {
+                ...detail,
+                referer: 'https://www.eropuru.com/',
+                initialImages,
+              },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'エロプル画像の解析に失敗しました',
+      });
+    }
+  }
+
+  // 7. Hitomi.la
+  if (method === 'GET' && pathname === '/api/sites/hitomi/list') {
+    const category = (query.get('category') ?? 'index').trim();
+    const q = (query.get('q') ?? '').trim();
+    const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+    return respondWithSiteCache(
+      query,
+      {
+        cacheKey: `hitomi:list:cat=${category}:q=${q}:p${page}`,
+        ttlMs: 5 * 60 * 1000,
+        staleGraceMs: 30 * 60 * 1000,
+        defaultError: 'Hitomi.la の取得に失敗しました',
+      },
+      async () => {
+        const hitomiBinary = (
+          targetUrl: string,
+          headers: Record<string, string> = {},
+          options: { timeoutSec?: number; maxBytes?: number } = {},
+        ) =>
+          bridgeFetchBinary(
+            targetUrl,
+            { 'User-Agent': DEFAULT_USER_AGENT, Accept: '*/*', ...headers },
+            options,
+          );
+
+        const parsed = await browseHitomi({ category, q, page }, bridgeFetchText, hitomiBinary);
+        const itemsWithBase64 = await attachBase64Thumbnails(parsed.items, 8, HITOMI_REFERER);
+        return {
+          ok: true,
+          skipCache: itemsWithBase64.length === 0 && !q,
+          payload: {
+            ok: true,
+            items: itemsWithBase64,
+            pagination: parsed.pagination,
+          },
+        };
+      },
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/hitomi/detail') {
+    const rawUrl = (query.get('url') ?? query.get('id') ?? '').trim();
+    if (!rawUrl) {
+      return makeJsonResponse(400, { ok: false, error: '作品ID または URL を指定してください' });
+    }
+
+    return respondWithSiteCache(
+      query,
+      {
+        cacheKey: `hitomi:detail:${rawUrl}`,
+        ttlMs: 15 * 60 * 1000,
+        staleGraceMs: 60 * 60 * 1000,
+        defaultError: 'Hitomi.la 作品の解析に失敗しました',
+      },
+      async () => {
+        const detail = await fetchHitomiDetail(rawUrl, bridgeFetchText);
+        const initialImages = await fetchImagesAsBase64Batch(
+          detail.pageUrls.slice(0, 10),
+          HITOMI_REFERER,
+          8,
+        );
+
+        return {
+          ok: true,
+          skipCache: detail.pageUrls.length === 0,
+          payload: {
+            ok: true,
+            manga: {
+              ...detail,
+              referer: HITOMI_REFERER,
+              initialImages,
+            },
+          },
+        };
+      },
+    );
+  }
+
+  // 8. NukiBooks
+  if (method === 'GET' && pathname === '/api/sites/nukibooks/list') {
+    try {
+      const category = (query.get('category') ?? '').trim();
+      const sortType = (query.get('type') ?? '').trim();
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl = 'https://nukibooks.com/';
+      if (q) {
+        const u = new URL('https://nukibooks.com/articles/search');
+        u.searchParams.set('keyword', q);
+        if (page > 1) u.searchParams.set('page', String(page));
+        targetUrl = u.toString();
+      } else if (category === 'trend') {
+        targetUrl = 'https://nukibooks.com/articles/trend';
+      } else if (category === 'rank') {
+        targetUrl = 'https://nukibooks.com/articles/rank';
+      } else if (/^[124]$/.test(category)) {
+        const u = new URL(`https://nukibooks.com/categories/${category}`);
+        if (sortType === 'popular') u.searchParams.set('type', 'popular');
+        if (page > 1) u.searchParams.set('page', String(page));
+        targetUrl = u.toString();
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `nukibooks:list:cat=${category}:t=${sortType}:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'NukiBooks の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['nukibooks.com', 'www.nukibooks.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl,
+              },
+            };
+          }
+
+          const parsed = parseNukibooksListFromHtml(result.html, page);
+          const itemsWithBase64 = await attachBase64Thumbnails(
+            parsed.items,
+            10,
+            'https://nukibooks.com/',
+          );
+
+          return {
+            ok: true,
+            skipCache: itemsWithBase64.length === 0 && !q,
+            payload: {
+              ok: true,
+              items: itemsWithBase64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'NukiBooks の取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/nukibooks/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      const rawId = (query.get('id') ?? '').trim();
+      const target =
+        rawUrl || (/^\d+$/.test(rawId) ? `https://nukibooks.com/articles/${rawId}` : '');
+      if (!target) {
+        return makeJsonResponse(400, {
+          ok: false,
+          error: '作品ページ URL または ID を指定してください',
+        });
+      }
+
+      const validated = await validateExternalUrl(target, {
+        allowedHosts: ['nukibooks.com', 'www.nukibooks.com'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `nukibooks:detail:${validated.toString()}`,
+          ttlMs: 15 * 60 * 1000,
+          staleGraceMs: 60 * 60 * 1000,
+          defaultError: 'NukiBooks 作品の解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['nukibooks.com', 'www.nukibooks.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const detail = parseNukibooksDetailFromHtml(result.html, result.finalUrl);
+          const initialImages = await fetchImagesAsBase64Batch(
+            detail.pageUrls.slice(0, 10),
+            'https://nukibooks.com/',
+            8,
+          );
+
+          return {
+            ok: true,
+            skipCache: detail.pageUrls.length === 0,
+            payload: {
+              ok: true,
+              manga: {
+                ...detail,
+                referer: 'https://nukibooks.com/',
+                initialImages,
+              },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'NukiBooks 作品の解析に失敗しました',
+      });
+    }
+  }
+
+  // 8b. MangaRaw
+  if (method === 'GET' && pathname === '/api/sites/mangaraw/list') {
+    const sort = (query.get('sort') ?? 'latest').trim();
+    const genre = (query.get('genre') ?? '').trim();
+    const q = (query.get('q') ?? '').trim();
+    const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+    const includeGenres = (query.get('includeGenres') ?? '') === '1';
+
+    return respondWithSiteCache(
+      query,
+      {
+        cacheKey: `mangaraw:list:s=${sort}:g=${genre}:q=${q}:p${page}:inc=${includeGenres ? '1' : '0'}`,
+        ttlMs: 5 * 60 * 1000,
+        staleGraceMs: 30 * 60 * 1000,
+        defaultError: 'MangaRaw の取得に失敗しました',
+      },
+      async () => {
+        const result = await browseMangaraw({ sort, genre, q, page });
+        let genres;
+        if (includeGenres) {
+          try {
+            genres = await fetchMangarawGenres();
+          } catch {
+            genres = undefined;
+          }
+        }
+
+        return {
+          ok: true,
+          skipCache: result.items.length === 0 && !q,
+          payload: {
+            ok: true,
+            items: result.items,
+            pagination: result.pagination,
+            ...(genres ? { genres } : {}),
+          },
+        };
+      },
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/mangaraw/manga') {
+    const id = (query.get('id') ?? '').trim();
+    if (!id) {
+      return makeJsonResponse(400, { ok: false, error: '作品IDを指定してください' });
+    }
+
+    return respondWithSiteCache(
+      query,
+      {
+        cacheKey: `mangaraw:manga:${id}`,
+        ttlMs: 10 * 60 * 1000,
+        staleGraceMs: 60 * 60 * 1000,
+        defaultError: 'MangaRaw 作品情報の取得に失敗しました',
+      },
+      async () => {
+        const manga = await fetchMangarawMangaInfo(id);
+        return { ok: true, payload: { ok: true, manga } };
+      },
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/mangaraw/detail') {
+    const rawId = (query.get('id') ?? query.get('chapterId') ?? '').trim();
+    const rawUrl = (query.get('url') ?? '').trim();
+    let chapterId = rawId;
+    if (!chapterId && rawUrl) {
+      const m = rawUrl.match(/\/chapter\/(\d+)/);
+      if (m) chapterId = m[1];
+    }
+    if (!chapterId) {
+      return makeJsonResponse(400, { ok: false, error: 'チャプターIDを指定してください' });
+    }
+
+    return respondWithSiteCache(
+      query,
+      {
+        cacheKey: `mangaraw:chapter:${chapterId}`,
+        ttlMs: 20 * 60 * 1000,
+        staleGraceMs: 2 * 60 * 60 * 1000,
+        defaultError: 'MangaRaw チャプターの解析に失敗しました',
+      },
+      async () => {
+        const manga = await fetchMangarawChapterDetail(chapterId);
+        return {
+          ok: true,
+          skipCache: manga.pageUrls.length === 0,
+          payload: { ok: true, manga },
+        };
+      },
+    );
+  }
+
+  // 9. XVideos
+  if (method === 'GET' && pathname === '/api/sites/xvideos/list') {
+    try {
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl = page > 1 ? `https://www.xvideos.com/new/${page}` : 'https://www.xvideos.com/';
+      if (q) {
+        const u = new URL('https://www.xvideos.com/');
+        u.searchParams.set('k', q);
+        if (page > 1) u.searchParams.set('p', String(page - 1));
+        targetUrl = u.toString();
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `xvideos:list:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'XVideos の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['www.xvideos.com', 'xvideos.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl,
+              },
+            };
+          }
+
+          const parsed = parseXvideosListFromHtml(result.html, page);
+          const videosWithB64 = await attachBase64Thumbnails(
+            parsed.videos,
+            8,
+            'https://www.xvideos.com/',
+          );
+          return {
+            ok: true,
+            skipCache: videosWithB64.length === 0 && !q,
+            payload: {
+              ok: true,
+              videos: videosWithB64,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'XVideos の取得に失敗しました',
+      });
+    }
+  }
+
+  // 10. Jable.tv
+  if (method === 'GET' && pathname === '/api/sites/jable/list') {
+    try {
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl =
+        page > 1
+          ? `https://jable.tv/latest-updates/${page}/?lang=jp`
+          : 'https://jable.tv/latest-updates/?lang=jp';
+      if (q) {
+        targetUrl =
+          page > 1
+            ? `https://jable.tv/search/${encodeURIComponent(q)}/${page}/?lang=jp`
+            : `https://jable.tv/search/${encodeURIComponent(q)}/?lang=jp`;
+      }
+
+      const opts = readFetcherOptions(reqHeaders);
+      const propSolver = (getScriptProps()?.getProperty('FLARESOLVERR_URL') || '').trim();
+      const hasSolver = Boolean(opts.flareSolverrUrl?.trim() || propSolver);
+      const hasDirectCreds = hasSolver || Boolean(opts.cookie?.trim());
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `jable:list:q=${q}:p${page}:cred=${hasDirectCreds ? '1' : '0'}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'Jable.tv の取得に失敗しました',
+        },
+        async () => {
+          if (hasDirectCreds) {
+            const result = await fetchTargetPage(targetUrl, {
+              ...opts,
+              allowedHosts: ['jable.tv', 'www.jable.tv'],
+            });
+            if (result.ok) {
+              const parsed = parseJableListFromHtml(result.html, page);
+              const videosWithB64 = await attachBase64Thumbnails(parsed.videos, 8, 'https://jable.tv/');
+              return {
+                ok: true,
+                skipCache: videosWithB64.length === 0 && !q,
+                payload: {
+                  ok: true,
+                  viaFlareSolverr: result.viaFlareSolverr,
+                  videos: videosWithB64,
+                  pagination: parsed.pagination,
+                },
+              };
+            }
+          }
+
+          const rssRes = await bridgeFetchBinary('https://jable.tv/rss/', {
+            'User-Agent': opts.userAgent?.trim() || DEFAULT_USER_AGENT,
+            Accept: 'application/rss+xml,application/xml,text/xml,*/*',
+          });
+          if (rssRes.ok) {
+            const parsedRss = parseJableRssFromXml(rssRes.buffer.toString('utf8'), page);
+            const filtered = q
+              ? parsedRss.videos.filter(
+                  (v) =>
+                    v.title.toLowerCase().includes(q.toLowerCase()) ||
+                    v.code.toLowerCase().includes(q.toLowerCase()),
+                )
+              : parsedRss.videos;
+            const videosWithB64 = await attachBase64Thumbnails(filtered, 8, 'https://jable.tv/');
+            return {
+              ok: true,
+              skipCache: videosWithB64.length === 0 && !q,
+              payload: {
+                ok: true,
+                viaFlareSolverr: false,
+                viaRssFallback: true,
+                videos: videosWithB64,
+                pagination: parsedRss.pagination,
+              },
+            };
+          }
+
+          return {
+            ok: false,
+            status: 200,
+            payload: {
+              ok: false,
+              cloudflareBlocked: true,
+              error: 'jable.tv の取得に失敗しました',
+              targetUrl,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Jable.tv の取得に失敗しました',
+      });
+    }
+  }
+
+  // 11. jp.xsz-av.com
+  if (method === 'GET' && pathname === '/api/sites/xszav/list') {
+    try {
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl =
+        page > 1 ? `https://jp.xsz-av.com/page/${page}/` : 'https://jp.xsz-av.com/';
+      if (q) {
+        const u = new URL(
+          page > 1 ? `https://jp.xsz-av.com/page/${page}/` : 'https://jp.xsz-av.com/',
+        );
+        u.searchParams.set('s', q);
+        targetUrl = u.toString();
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `xszav:list:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'XSZ-AV の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const directRes = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['jp.xsz-av.com', 'xsz-av.com', 'www.xsz-av.com'],
+          });
+
+          if (directRes.ok) {
+            const parsed = parseXszavListFromHtml(directRes.html, page);
+            if (parsed.videos.length > 0) {
+              const videosWithB64 = await attachBase64Thumbnails(
+                parsed.videos,
+                8,
+                'https://jp.xsz-av.com/',
+              );
+              return {
+                ok: true,
+                payload: {
+                  ok: true,
+                  viaFlareSolverr: directRes.viaFlareSolverr,
+                  videos: videosWithB64,
+                  pagination: parsed.pagination,
+                },
+              };
+            }
+          }
+
+          const fallbackUrl = q
+            ? `https://123av.com/ja/search?keyword=${encodeURIComponent(q)}${page > 1 ? `&page=${page}` : ''}`
+            : `https://123av.com/ja/uncensored${page > 1 ? `?page=${page}` : ''}`;
+          const avRes = await fetchTargetPage(fallbackUrl, {
+            ...opts,
+            allowedHosts: ['123av.com', 'www.123av.com'],
+          });
+          if (avRes.ok) {
+            const parsedAv = parse123avListFromHtml(avRes.html, page);
+            const videosWithB64 = await attachBase64Thumbnails(
+              parsedAv.videos,
+              8,
+              'https://123av.com/',
+            );
+            return {
+              ok: true,
+              skipCache: videosWithB64.length === 0 && !q,
+              payload: {
+                ok: true,
+                viaFallback: true,
+                videos: videosWithB64,
+                pagination: parsedAv.pagination,
+              },
+            };
+          }
+
+          return {
+            ok: false,
+            status: 200,
+            payload: {
+              ok: false,
+              cloudflareBlocked: directRes.cloudflareBlocked,
+              error: directRes.error || 'jp.xsz-av.com の取得に失敗しました',
+              targetUrl,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'XSZ-AV の取得に失敗しました',
+      });
+    }
+  }
+
+  // 12. 虹画像
+  if (method === 'GET' && pathname === '/api/sites/nijigazo/list') {
+    try {
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl =
+        page > 1 ? `https://niji-gazo.com/page/${page}/` : 'https://niji-gazo.com/';
+      if (q) {
+        const u = new URL(
+          page > 1 ? `https://niji-gazo.com/page/${page}/` : 'https://niji-gazo.com/',
+        );
+        u.searchParams.set('s', q);
+        targetUrl = u.toString();
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `nijigazo:list:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: '虹画像の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
+          });
+
+          if (result.ok) {
+            const parsed = parseNijigazoListFromHtml(result.html, page);
+            const itemsWithB64 = await attachBase64Thumbnails(
+              parsed.items,
+              8,
+              'https://niji-gazo.com/',
+            );
+            return {
+              ok: true,
+              skipCache: itemsWithB64.length === 0 && !q,
+              payload: {
+                ok: true,
+                viaFlareSolverr: result.viaFlareSolverr,
+                items: itemsWithB64,
+                pagination: parsed.pagination,
+              },
+            };
+          }
+
+          return {
+            ok: false,
+            status: 200,
+            payload: {
+              ok: false,
+              cloudflareBlocked: result.cloudflareBlocked,
+              error: result.error,
+              targetUrl,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '虹画像の取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/nijigazo/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      if (!rawUrl) {
+        return makeJsonResponse(400, { ok: false, error: '記事 URL を指定してください' });
+      }
+      const validated = await validateExternalUrl(rawUrl, {
+        allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `nijigazo:detail:${validated.toString()}`,
+          ttlMs: 15 * 60 * 1000,
+          staleGraceMs: 60 * 60 * 1000,
+          defaultError: '虹画像ページの解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const detail = parseNijigazoDetailFromHtml(result.html, result.finalUrl);
+          if (detail.video.poster) {
+            const posterB64 = await fetchImageAsBase64(detail.video.poster, 'https://niji-gazo.com/');
+            if (posterB64) detail.video.poster = posterB64;
+          }
+          const initialImages = await fetchImagesAsBase64Batch(
+            detail.manga.pageUrls.slice(0, 10),
+            'https://niji-gazo.com/',
+            8,
+          );
+
+          return {
+            ok: true,
+            skipCache: detail.video.streams.length === 0 && detail.manga.pageUrls.length === 0,
+            payload: {
+              ok: true,
+              mode: detail.mode,
+              video: detail.video,
+              manga: {
+                ...detail.manga,
+                referer: 'https://niji-gazo.com/',
+                initialImages,
+              },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '虹画像ページの解析に失敗しました',
+      });
+    }
+  }
+
+  // 13. エチケン
+  if (method === 'GET' && pathname === '/api/sites/hken/list') {
+    try {
+      const mode = (query.get('mode') ?? 'new').trim();
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `hken:list:m=${mode}:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'エチケンの取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+
+          let result;
+          if (q) {
+            const form = new URLSearchParams({
+              searchTitle: q,
+              searchStart: String(page),
+              searchMatchTitle: 'and',
+            });
+            result = await fetchHkenPage('https://www.h-ken.net/txt/search/', {
+              ...opts,
+              method: 'POST',
+              body: form.toString(),
+            });
+          } else {
+            let targetUrl = 'https://www.h-ken.net/txt/';
+            if (mode === 'ranking') targetUrl = 'https://www.h-ken.net/txt/ranking/';
+            else if (mode === 'yesterday') targetUrl = 'https://www.h-ken.net/txt/ranking/score/yesterday/';
+            result = await fetchHkenPage(targetUrl, opts);
+          }
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                error: result.error || 'エチケンの取得に失敗しました',
+                targetUrl: result.finalUrl,
+              },
+            };
+          }
+
+          const parsed = parseHkenListFromHtml(result.html, page);
+          const itemsWithB64 = await attachBase64Thumbnails(
+            parsed.items.map((item) => ({ ...item, thumbnail: item.thumbnail || '' })),
+            8,
+            'https://www.h-ken.net/',
+          );
+          for (let i = 0; i < parsed.items.length; i++) {
+            if (parsed.items[i].thumbnail && itemsWithB64[i]?.thumbnail) {
+              parsed.items[i].thumbnail = itemsWithB64[i].thumbnail;
+            }
+          }
+          return {
+            ok: true,
+            skipCache: parsed.items.length === 0 && !q,
+            payload: {
+              ok: true,
+              items: parsed.items,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'エチケンの取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/hken/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      const rawId = (query.get('id') ?? '').trim();
+      const target =
+        rawUrl ||
+        (/^\d+$/.test(rawId) ? `https://www.h-ken.net/txt/contents/${rawId}/` : '');
+      if (!target) {
+        return makeJsonResponse(400, { ok: false, error: '作品 URL または ID を指定してください' });
+      }
+
+      const validated = await validateExternalUrl(target, {
+        allowedHosts: ['www.h-ken.net', 'h-ken.net'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `hken:detail:${validated.toString()}`,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 2 * 60 * 60 * 1000,
+          defaultError: 'エチケン作品の解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const firstPage = await fetchHkenPage(validated.toString(), opts);
+          if (!firstPage.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                error: firstPage.error || '小説ページの取得に失敗しました',
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const parsed = parseHkenDetailPageFromHtml(firstPage.html, firstPage.finalUrl);
+          const allBlocks = [...parsed.blocks];
+          const maxPagesToFetch = Math.min(parsed.maxPage, 8);
+          for (let p = 2; p <= maxPagesToFetch; p++) {
+            const nextUrl = `https://www.h-ken.net/txt/contents/${parsed.id}/page_${p}/`;
+            const nextPage = await fetchHkenPage(nextUrl, opts);
+            if (!nextPage.ok) break;
+            const nextParsed = parseHkenDetailPageFromHtml(nextPage.html, nextUrl);
+            allBlocks.push(...nextParsed.blocks);
+          }
+
+          const imgUrls = allBlocks
+            .filter((b) => b.type === 'image' && b.url)
+            .map((b) => b.url!);
+          if (imgUrls.length > 0) {
+            const b64List = await fetchImagesAsBase64Batch(imgUrls, 'https://www.h-ken.net/', 6);
+            const map = new Map(b64List.map((r) => [r.url, r.base64]));
+            for (const blk of allBlocks) {
+              if (blk.type === 'image' && blk.url) {
+                const b64 = map.get(blk.url);
+                if (b64) blk.base64 = b64;
+              }
+            }
+          }
+
+          return {
+            ok: true,
+            skipCache: allBlocks.length === 0,
+            payload: {
+              ok: true,
+              novel: {
+                id: parsed.id,
+                site: 'hken' as const,
+                title: parsed.title,
+                author: parsed.author,
+                category: parsed.category,
+                url: parsed.url,
+                tags: parsed.tags,
+                blocks: allBlocks,
+              },
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'エチケン作品の解析に失敗しました',
+      });
+    }
+  }
+
+  // 14. みんなのエッチ体験
+  if (method === 'GET' && pathname === '/api/sites/minh/list') {
+    try {
+      const category = (query.get('category') ?? '').trim();
+      const q = (query.get('q') ?? '').trim();
+      const page = Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1);
+
+      let targetUrl = page > 1 ? `https://min-h.com/page/${page}/` : 'https://min-h.com/';
+      if (q) {
+        const u = new URL(page > 1 ? `https://min-h.com/page/${page}/` : 'https://min-h.com/');
+        u.searchParams.set('s', q);
+        targetUrl = u.toString();
+      } else if (category && /^[a-zA-Z0-9_/-]{1,80}$/.test(category)) {
+        const cleanCat = category.replace(/^\/+|\/+$/g, '');
+        targetUrl =
+          page > 1
+            ? `https://min-h.com/category/${cleanCat}/page/${page}/`
+            : `https://min-h.com/category/${cleanCat}/`;
+      }
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `minh:list:c=${category}:q=${q}:p${page}`,
+          ttlMs: 5 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
+          defaultError: 'min-h.com の取得に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(targetUrl, {
+            ...opts,
+            allowedHosts: ['min-h.com', 'www.min-h.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl,
+              },
+            };
+          }
+
+          const parsed = parseMinhListFromHtml(result.html, page);
+          const itemsWithB64 = await attachBase64Thumbnails(
+            parsed.items.map((item) => ({ ...item, thumbnail: item.thumbnail || '' })),
+            8,
+            'https://min-h.com/',
+          );
+          for (let i = 0; i < parsed.items.length; i++) {
+            if (parsed.items[i].thumbnail && itemsWithB64[i]?.thumbnail) {
+              parsed.items[i].thumbnail = itemsWithB64[i].thumbnail;
+            }
+          }
+
+          return {
+            ok: true,
+            skipCache: parsed.items.length === 0 && !q,
+            payload: {
+              ok: true,
+              items: parsed.items,
+              pagination: parsed.pagination,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'min-h.com の取得に失敗しました',
+      });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/sites/minh/detail') {
+    try {
+      const rawUrl = (query.get('url') ?? '').trim();
+      if (!rawUrl) {
+        return makeJsonResponse(400, { ok: false, error: '記事 URL を指定してください' });
+      }
+      const validated = await validateExternalUrl(rawUrl, {
+        allowedHosts: ['min-h.com', 'www.min-h.com'],
+        requireHttps: true,
+      });
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `minh:detail:${validated.toString()}`,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 2 * 60 * 60 * 1000,
+          defaultError: '記事の解析に失敗しました',
+        },
+        async () => {
+          const opts = readFetcherOptions(reqHeaders);
+          const result = await fetchTargetPage(validated.toString(), {
+            ...opts,
+            allowedHosts: ['min-h.com', 'www.min-h.com'],
+          });
+
+          if (!result.ok) {
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: result.error,
+                targetUrl: validated.toString(),
+              },
+            };
+          }
+
+          const detail = parseMinhDetailFromHtml(result.html, result.finalUrl);
+          const imgUrls = detail.blocks
+            .filter((b) => b.type === 'image' && b.url)
+            .map((b) => b.url!);
+          if (imgUrls.length > 0) {
+            const b64List = await fetchImagesAsBase64Batch(imgUrls, 'https://min-h.com/', 6);
+            const map = new Map(b64List.map((r) => [r.url, r.base64]));
+            for (const blk of detail.blocks) {
+              if (blk.type === 'image' && blk.url) {
+                const b64 = map.get(blk.url);
+                if (b64) blk.base64 = b64;
+              }
+            }
+          }
+
+          return {
+            ok: true,
+            skipCache: detail.blocks.length === 0,
+            payload: {
+              ok: true,
+              novel: detail,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '記事の解析に失敗しました',
+      });
+    }
+  }
+
+  // Batch Base64 converter for remaining manga pages
+  if (method === 'POST' && pathname === '/api/manga/pages') {
+    try {
+      const rawUrls = Array.isArray(parsedBody.urls) ? parsedBody.urls : [];
+      let referer = 'https://momon-ga.com/';
+      if (typeof parsedBody.referer === 'string' && parsedBody.referer.trim()) {
+        const validRef = await validateExternalUrl(parsedBody.referer.trim(), { requireHttps: true });
+        referer = `${validRef.origin}/`;
+      }
+
+      const safeUrls: string[] = [];
+      for (const item of rawUrls.slice(0, 20)) {
+        if (typeof item !== 'string' || !item.trim()) continue;
+        const validated = await validateExternalUrl(item.trim(), { requireHttps: true });
+        safeUrls.push(validated.toString());
+      }
+
+      const images = await fetchImagesAsBase64Batch(safeUrls, referer, 8);
+      return makeJsonResponse(200, { ok: true, images });
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '漫画画像のBase64変換に失敗しました',
+      });
+    }
+  }
+
+  // Video extraction
+  if (method === 'GET' && pathname === '/api/video') {
+    try {
+      const site = (query.get('site') ?? '').trim().toLowerCase();
+      const rawSlug = (query.get('slug') ?? '').trim();
+      const rawUrl = (query.get('url') ?? '').trim();
+
+      let targetUrl = '';
+      if (rawUrl) {
+        const validated = await validateExternalUrl(rawUrl, {
+          requireHttps: true,
+        });
+        targetUrl = validated.toString();
+      } else if (rawSlug) {
+        const slug = sanitizeSlug(rawSlug);
+        if (site === 'missav') {
+          targetUrl = `https://missav.ws/ja/${encodeURIComponent(slug)}`;
+        } else if (site === 'jable') {
+          targetUrl = `https://jable.tv/videos/${encodeURIComponent(slug)}/`;
+        } else if (site === 'xvideos') {
+          targetUrl = `https://www.xvideos.com/video.${encodeURIComponent(slug)}/video`;
+        } else if (site === 'twrank') {
+          targetUrl = `https://twrank.net/videos/${encodeURIComponent(slug)}`;
+        } else if (site === 'pornhub') {
+          targetUrl = `https://jp.pornhub.com/view_video.php?viewkey=${encodeURIComponent(slug)}`;
+        } else {
+          targetUrl = `https://njavtv.com/ja/${encodeURIComponent(slug)}`;
+        }
+      } else {
+        return makeJsonResponse(400, { ok: false, error: 'slug または url を指定してください' });
+      }
+
+      const opts = readFetcherOptions(reqHeaders);
+      const propSolver = (getScriptProps()?.getProperty('FLARESOLVERR_URL') || '').trim();
+      const hasSolver = Boolean(opts.flareSolverrUrl?.trim() || propSolver);
+      const hasCookie = Boolean(opts.cookie?.trim());
+      const credSuffix = hasCookie
+        ? `:c=${crypto
+            .createHash('sha256')
+            .update(`${opts.cookie ?? ''}|${opts.userAgent ?? ''}`)
+            .digest('hex')
+            .slice(0, 12)}`
+        : '';
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `video:site=${site}:url=${targetUrl}${credSuffix}`,
+          ttlMs: 3 * 60 * 1000,
+          staleGraceMs: 15 * 60 * 1000,
+          defaultError: '動画ページの解析に失敗しました',
+        },
+        async () => {
+          const isMissavTarget = site === 'missav' || targetUrl.includes('missav.');
+          const isNjavTarget = site === 'njavtv' || targetUrl.includes('njavtv.');
+          const isJableTarget = site === 'jable' || targetUrl.includes('jable.tv');
+          const isXszavTarget = site === 'xszav' || targetUrl.includes('xsz-av.com');
+
+          const result =
+            (isMissavTarget || isJableTarget) && !hasSolver && !hasCookie
+              ? {
+                  ok: false,
+                  status: 403,
+                  html: '',
+                  finalUrl: targetUrl,
+                  cloudflareBlocked: true,
+                  viaFlareSolverr: false,
+                  error: `${new URL(targetUrl).hostname} blocked`,
+                }
+              : await fetchTargetPage(targetUrl, opts);
+
+          if (!result.ok) {
+            if (isMissavTarget || isNjavTarget || isJableTarget || isXszavTarget) {
+              const slugCandidate = rawSlug || targetUrl.split('/').filter(Boolean).pop() || '';
+              const code = extractVideoCode(slugCandidate);
+
+              const njavMirrorUrl = `https://njavtv.com/ja/${encodeURIComponent(code.toLowerCase())}`;
+              const [meta, avRes, njavMirrorRes, javggRes] = await Promise.all([
+                lookupMissavMetaViaRecombee(slugCandidate),
+                resolveStreamsVia123av(slugCandidate, bridgeFetchText),
+                isMissavTarget ? fetchTargetPage(njavMirrorUrl, opts) : Promise.resolve(null),
+                resolveStreamsViaJavgg(slugCandidate, bridgeFetchText),
+              ]);
+
+              const mergedStreams: ExtractedStream[] = [];
+              for (const s of avRes.streams) {
+                if (!mergedStreams.some((existing) => existing.url === s.url)) {
+                  mergedStreams.push(s);
+                }
+              }
+              let mirrorDetail: ExtractedVideoDetail | null = null;
+              if (njavMirrorRes && njavMirrorRes.ok) {
+                mirrorDetail = extractStreamsFromHtml(njavMirrorRes.html, njavMirrorRes.finalUrl);
+                for (const s of mirrorDetail.streams) {
+                  if (!mergedStreams.some((existing) => existing.url === s.url)) {
+                    mergedStreams.push(s);
+                  }
+                }
+              }
+              for (const s of javggRes.streams) {
+                if (!mergedStreams.some((existing) => existing.url === s.url)) {
+                  mergedStreams.push(s);
+                }
+              }
+
+              if (mergedStreams.length > 0) {
+                const avDetail = avRes.detailFrom123av;
+                let poster =
+                  meta?.poster ||
+                  avDetail.poster ||
+                  mirrorDetail?.poster ||
+                  javggRes.detailFromJavgg.poster ||
+                  '';
+                if (poster) {
+                  const posterRef = poster.includes('123av.')
+                    ? 'https://123av.com/'
+                    : 'https://missav.ws/';
+                  const posterB64 = await fetchImageAsBase64(poster, posterRef);
+                  if (posterB64) poster = posterB64;
+                }
+                return {
+                  ok: true,
+                  payload: {
+                    ok: true,
+                    viaFlareSolverr: false,
+                    viaFallback: true,
+                    video: {
+                      slug: slugCandidate || code.toLowerCase(),
+                      code,
+                      title:
+                        meta?.title ||
+                        avDetail.title ||
+                        mirrorDetail?.title ||
+                        javggRes.detailFromJavgg.title ||
+                        code,
+                      poster,
+                      duration:
+                        meta?.duration || avDetail.duration || mirrorDetail?.duration || '',
+                      releaseDate:
+                        meta?.releaseDate ||
+                        avDetail.releaseDate ||
+                        mirrorDetail?.releaseDate ||
+                        '',
+                      actresses:
+                        (meta?.actresses?.length
+                          ? meta.actresses
+                          : avDetail.actresses?.length
+                            ? avDetail.actresses
+                            : mirrorDetail?.actresses) ?? [],
+                      genres:
+                        (meta?.genres?.length
+                          ? meta.genres
+                          : avDetail.genres?.length
+                            ? avDetail.genres
+                            : mirrorDetail?.genres?.length
+                              ? mirrorDetail.genres
+                              : javggRes.detailFromJavgg.genres) ?? [],
+                      maker: meta?.maker || avDetail.maker || mirrorDetail?.maker || '',
+                      description: avDetail.description || mirrorDetail?.description || '',
+                      sourceUrl: targetUrl,
+                      streams: mergedStreams,
+                    },
+                  },
+                };
+              }
+            }
+
+            const isTwrank503 = targetUrl.includes('twrank.net') && result.status === 503;
+            return {
+              ok: false,
+              status: 200,
+              payload: {
+                ok: false,
+                cloudflareBlocked: result.cloudflareBlocked,
+                error: isTwrank503
+                  ? 'twrank.net 側が一時的なアクセス制限 (HTTP 503) を返しています。10秒ほどおいて再度お試しください。'
+                  : result.error,
+                targetUrl,
+              },
+            };
+          }
+
+          const finalHost = new URL(result.finalUrl).hostname.toLowerCase();
+          let detail;
+          let imgReferer = 'https://njavtv.com/';
+          if (finalHost.includes('123av.')) {
+            detail = await parse123avDetailFromHtml(result.html, result.finalUrl, bridgeFetchText);
+            imgReferer = 'https://123av.com/';
+          } else if (finalHost.includes('xvideos.com')) {
+            detail = parseXvideosDetailFromHtml(result.html, result.finalUrl);
+            imgReferer = 'https://www.xvideos.com/';
+          } else if (finalHost.includes('jable.tv')) {
+            detail = parseJableDetailFromHtml(result.html, result.finalUrl);
+            imgReferer = 'https://jable.tv/';
+          } else if (finalHost.includes('xsz-av.com')) {
+            detail = parseXszavDetailFromHtml(result.html, result.finalUrl);
+            imgReferer = 'https://jp.xsz-av.com/';
+          } else if (finalHost.includes('niji-gazo.com')) {
+            detail = parseNijigazoDetailFromHtml(result.html, result.finalUrl).video;
+            imgReferer = 'https://niji-gazo.com/';
+          } else if (finalHost.includes('twrank.net')) {
+            detail = parseTwrankDetailFromHtml(result.html, result.finalUrl);
+            imgReferer = 'https://twrank.net/';
+          } else if (finalHost.includes('pornhub.com')) {
+            detail = await resolvePornhubDetailWithFallback(
+              targetUrl,
+              result.html,
+              result.finalUrl,
+              opts,
+            );
+            imgReferer = 'https://jp.pornhub.com/';
+          } else {
+            detail = extractStreamsFromHtml(result.html, result.finalUrl);
+            if (finalHost.includes('missav')) imgReferer = 'https://missav.ws/';
+          }
+
+          if (detail.poster) {
+            const posterB64 = await fetchImageAsBase64(detail.poster, imgReferer);
+            if (posterB64) detail.poster = posterB64;
+          }
+          return {
+            ok: true,
+            skipCache: detail.streams.length === 0,
+            payload: {
+              ok: true,
+              viaFlareSolverr: result.viaFlareSolverr,
+              video: detail,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : '動画ページの解析に失敗しました',
+      });
+    }
+  }
+
+  // HLS master variants
+  if (method === 'GET' && pathname === '/api/hls-variants') {
+    try {
+      const targetRaw = (query.get('url') ?? '').trim();
+      const refRaw = (query.get('ref') ?? '').trim();
+      if (!targetRaw) {
+        return makeJsonResponse(400, { ok: false, error: 'URLが指定されていません' });
+      }
+
+      const validated = await validateExternalUrl(targetRaw);
+      const validatedRef = refRaw
+        ? (await validateExternalUrl(refRaw)).origin + '/'
+        : undefined;
+      const ua = getHeaderCaseInsensitive(reqHeaders, 'x-custom-ua') || DEFAULT_USER_AGENT;
+
+      return await respondWithSiteCache(
+        query,
+        {
+          cacheKey: `hls-variants:${validated.toString()}:${validatedRef ?? ''}`,
+          ttlMs: 2 * 60 * 1000,
+          staleGraceMs: 5 * 60 * 1000,
+          defaultError: 'バリアント取得エラー',
+        },
+        async () => {
+          const variantHeaders: Record<string, string> = { 'User-Agent': ua };
+          applyStreamHostHeaders(variantHeaders, validated.toString(), validatedRef);
+          const upstream = await bridgeFetchBinary(validated.toString(), variantHeaders, {
+            timeoutSec: 12,
+            maxBytes: 2 * 1024 * 1024,
+          });
+
+          if (!upstream.ok) {
+            return { ok: false, status: 200, payload: { ok: false, variants: [] } };
+          }
+
+          const text = upstream.buffer.toString('utf8');
+          const variants = parseHlsMasterVariants(text, upstream.finalUrl);
+          return {
+            ok: true,
+            skipCache: variants.length === 0,
+            payload: { ok: true, variants },
+          };
+        },
+      );
+    } catch (err) {
+      return makeJsonResponse(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'バリアント取得エラー',
+      });
+    }
+  }
+
+  // Image proxy fallback (JSON base64 dataUrl)
+  if (method === 'GET' && pathname === '/api/image-proxy') {
+    const targetUrl = (query.get('url') ?? '').trim();
+    if (!targetUrl) {
+      return makeJsonResponse(400, { ok: false, error: 'Missing url parameter' });
+    }
+    const imgRes = await gasProxyImageBase64(targetUrl);
+    if (!imgRes.ok) {
+      return makeJsonResponse(400, { ok: false, error: imgRes.error || 'Image fetch failed' });
+    }
+    return makeJsonResponse(200, { ok: true, dataUrl: imgRes.dataUrl });
+  }
+
+  return makeJsonResponse(404, { ok: false, error: `Unknown API route: ${method} ${pathname}` });
+}
+
+export async function gasProxyImageBase64(imageUrl: string): Promise<{
+  ok: boolean;
+  dataUrl: string;
+  error?: string;
+}> {
+  try {
+    const raw = String(imageUrl || '').trim();
+    if (!raw) {
+      return { ok: false, dataUrl: '', error: 'Missing url' };
+    }
+    if (raw.startsWith('data:image/')) {
+      return { ok: true, dataUrl: raw };
+    }
+
+    const validated = await validateExternalUrl(raw, { requireHttps: false });
+    const h = validated.hostname.toLowerCase();
+
+    let referer = 'https://njavtv.com/';
+    if (h.includes('momon-ga')) referer = 'https://momon-ga.com/';
+    else if (h.includes('gold-usergeneratedcontent.net') || h.includes('hitomi.la'))
+      referer = 'https://hitomi.la/';
+    else if (h.includes('pashalism')) referer = 'https://pashalism.com/';
+    else if (h.includes('eropuru')) referer = 'https://www.eropuru.com/';
+    else if (h.includes('nukibooks')) referer = 'https://nukibooks.com/';
+    else if (h.includes('xvideos')) referer = 'https://www.xvideos.com/';
+    else if (h.includes('jable')) referer = 'https://jable.tv/';
+    else if (h.includes('xsz-av')) referer = 'https://jp.xsz-av.com/';
+    else if (h.includes('niji-gazo')) referer = 'https://niji-gazo.com/';
+    else if (h.includes('h-ken.net')) referer = 'https://www.h-ken.net/';
+    else if (h.includes('min-h.com')) referer = 'https://min-h.com/';
+    else if (h.includes('phncdn') || h.includes('pornhub')) referer = 'https://jp.pornhub.com/';
+    else if (h.includes('twimg') || h.includes('twrank')) referer = 'https://twrank.net/';
+    else if (h.includes('missav')) referer = 'https://missav.ws/';
+    else if (h.includes('mangaraw') || h.includes('mangarw') || h.includes('mangabuzz'))
+      referer = 'https://mangaraw.co.uk/';
+
+    const dataUrl = await fetchImageAsBase64(validated.toString(), referer, 8 * 1024 * 1024);
+    if (!dataUrl) {
+      return { ok: false, dataUrl: '', error: 'Image fetch failed' };
+    }
+    return { ok: true, dataUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      dataUrl: '',
+      error: err instanceof Error ? err.message : 'Invalid image URL',
+    };
+  }
+}
+
+export interface GasHlsProxyRequest {
+  url: string;
+  ref?: string;
+  ua?: string;
+  range?: string;
+}
+
+export interface GasHlsProxyResponse {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  contentRange?: string;
+  acceptRanges?: string;
+  isM3u8: boolean;
+  bodyText?: string;
+  bodyBase64?: string;
+  error?: string;
+}
+
+export async function gasHlsProxy(req: GasHlsProxyRequest): Promise<GasHlsProxyResponse> {
+  try {
+    const targetRaw = String(req?.url ?? '').trim();
+    const refRaw = String(req?.ref ?? '').trim();
+    if (!targetRaw) {
+      return {
+        ok: false,
+        status: 400,
+        contentType: 'text/plain',
+        isM3u8: false,
+        error: 'Missing url parameter',
+      };
+    }
+
+    await validateExternalUrl(targetRaw);
+    const validatedRef = refRaw ? (await validateExternalUrl(refRaw)).origin + '/' : undefined;
+    const ua = String(req?.ua ?? '').trim() || DEFAULT_USER_AGENT;
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': ua,
+      Accept: '*/*',
+    };
+    applyStreamHostHeaders(reqHeaders, targetRaw, validatedRef);
+    if (req?.range && String(req.range).trim()) {
+      reqHeaders.Range = String(req.range).trim();
+    }
+
+    const upstream = await bridgeFetchBinary(targetRaw, reqHeaders, {
+      timeoutSec: 20,
+      maxBytes: 20 * 1024 * 1024,
+    });
+
+    if (!upstream.ok) {
+      return {
+        ok: false,
+        status: upstream.status || 502,
+        contentType: 'text/plain',
+        isM3u8: false,
+        error: `Upstream error: HTTP ${upstream.status}`,
+      };
+    }
+
+    const contentType = upstream.contentType.toLowerCase();
+    const lowerUrl = upstream.finalUrl.toLowerCase();
+    const bodyPrefix = upstream.buffer.subarray(0, 16).toString('utf8');
+    const looksLikeM3u8 =
+      contentType.includes('mpegurl') ||
+      contentType.includes('m3u') ||
+      lowerUrl.includes('.m3u8') ||
+      bodyPrefix.startsWith('#EXTM3U');
+
+    if (looksLikeM3u8) {
+      const text = upstream.buffer.toString('utf8');
+      if (text.length > 5 * 1024 * 1024) {
+        return {
+          ok: false,
+          status: 413,
+          contentType: 'text/plain',
+          isM3u8: true,
+          error: 'Playlist too large',
+        };
+      }
+      const rewritten = rewriteM3u8Manifest(text, upstream.finalUrl, validatedRef);
+      return {
+        ok: true,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
+        isM3u8: true,
+        bodyText: rewritten,
+      };
+    }
+
+    const strippedPng = stripDisguisedPngHeader(upstream.buffer);
+    const buffer = strippedPng.buffer;
+    let outType = 'application/octet-stream';
+    if (
+      strippedPng.stripped ||
+      ((lowerUrl.includes('.jpeg') ||
+        lowerUrl.includes('.jpg') ||
+        lowerUrl.includes('.png') ||
+        contentType.startsWith('image/')) &&
+        buffer.length > 0 &&
+        buffer[0] === 0x47)
+    ) {
+      outType = 'video/mp2t';
+    } else if (contentType) {
+      outType = contentType;
+    }
+
+    return {
+      ok: true,
+      status: upstream.status === 206 ? 206 : 200,
+      contentType: outType,
+      contentRange: upstream.contentRange || undefined,
+      acceptRanges: upstream.acceptRanges || undefined,
+      isM3u8: false,
+      bodyBase64: buffer.toString('base64'),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 400,
+      contentType: 'text/plain',
+      isM3u8: false,
+      error: err instanceof Error ? err.message : 'HLS proxy error',
+    };
+  }
+}
+
+export async function gasFetchBinaryBase64(req: GasHlsProxyRequest): Promise<GasHlsProxyResponse> {
+  return gasHlsProxy(req);
+}
+
+export async function doGet(e?: {
+  parameter?: Record<string, string>;
+  queryString?: string;
+}): Promise<unknown> {
+  const g = globalThis as unknown as {
+    HtmlService?: {
+      createHtmlOutputFromFile(filename: string): {
+        setTitle(title: string): any;
+      };
+      XFrameOptionsMode?: { ALLOWALL: unknown };
+    };
+    ContentService?: {
+      createTextOutput(content: string): {
+        setMimeType(mime: unknown): unknown;
+      };
+      MimeType?: { JSON: unknown };
+    };
+  };
+
+  if (e?.parameter?.api === '1' && e.parameter.path && g.ContentService) {
+    const apiHeaders: Record<string, string> = {};
+    if (typeof e.parameter.token === 'string' && e.parameter.token.trim()) {
+      apiHeaders.Authorization = `Bearer ${e.parameter.token.trim()}`;
+    }
+    const resp = await gasApiDispatch({
+      method: 'GET',
+      path: e.parameter.path,
+      headers: apiHeaders,
+    });
+    const out = g.ContentService.createTextOutput(resp.bodyText);
+    return g.ContentService.MimeType?.JSON ? out.setMimeType(g.ContentService.MimeType.JSON) : out;
+  }
+
+  if (g.HtmlService) {
+    const output = g.HtmlService.createHtmlOutputFromFile('Index')
+      .setTitle('中学・学習サイト — 5教科 要点まとめ・一問一答・確認テスト')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1.0');
+    if (g.HtmlService.XFrameOptionsMode?.ALLOWALL && typeof output.setXFrameOptionsMode === 'function') {
+      output.setXFrameOptionsMode(g.HtmlService.XFrameOptionsMode.ALLOWALL);
+    }
+    return output;
+  }
+  return '';
+}
+
+export async function doPost(e?: {
+  postData?: { contents?: string };
+}): Promise<unknown> {
+  const g = globalThis as unknown as {
+    ContentService?: {
+      createTextOutput(content: string): {
+        setMimeType(mime: unknown): unknown;
+      };
+      MimeType?: { JSON: unknown };
+    };
+  };
+
+  let payload: GasApiRequest = { method: 'POST', path: '/api/health' };
+  if (e?.postData?.contents) {
+    try {
+      payload = JSON.parse(e.postData.contents) as GasApiRequest;
+    } catch {
+      payload = { method: 'POST', path: '/api/health' };
+    }
+  }
+  const resp = await gasApiDispatch(payload);
+  if (g.ContentService) {
+    const out = g.ContentService.createTextOutput(resp.bodyText);
+    return g.ContentService.MimeType?.JSON ? out.setMimeType(g.ContentService.MimeType.JSON) : out;
+  }
+  return resp;
+}
